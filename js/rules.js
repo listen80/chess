@@ -38,18 +38,26 @@ export function isKingInCheck(map, mans, sideMy) {
 }
 
 // 模拟把 man 走到 (ty,tx)，返回是否使己方王仍处于被将军（送将着法）
-export function leavesKingInCheck(map, mans, man, ty, tx) {
+// pace.ep 时被吃的过路兵不在目标格，而在 capX/capY，需一并移除并在回滚时复原
+export function leavesKingInCheck(map, mans, man, ty, tx, pace) {
   var ox = man.x, oy = man.y;
+  var epKey = null, epMan = null, epX = -1, epY = -1;
+  if (pace && pace.ep) {
+    epX = pace.capX; epY = pace.capY;
+    epKey = map[epY][epX];
+    if (epKey) { epMan = mans[epKey]; map[epY][epX] = null; }
+  }
   var eat = man.goto(ty, tx);
   var unsafe = isKingInCheck(map, mans, man.my);
   man.goto(oy, ox);
   map[ty][tx] = eat;
+  if (epMan) { map[epY][epX] = epKey; mans[epKey] = epMan; }
   return unsafe;
 }
 
 export function legalPaces(map, mans, man) {
   return man.pace().filter(function (p) {
-    return !leavesKingInCheck(map, mans, man, p.y, p.x);
+    return !leavesKingInCheck(map, mans, man, p.y, p.x, p);
   });
 }
 

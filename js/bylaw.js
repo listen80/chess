@@ -464,6 +464,9 @@ export const bylaw = {
   },
   pawn: function (map, y, x, my) {
     var pace = [];
+    // 过路兵（en passant）：globalThis.ep 记录上一手刚双步进兵所越过的空格
+    // ep = { x, y, capX, capY, side }；pace 标记 ep:true，被吃兵在 capX/capY
+    var ep = globalThis.ep;
     if (my === true) {
       // 右上
       if (
@@ -488,6 +491,10 @@ export const bylaw = {
           x: x - 1,
           y: y - 1,
         });
+      }
+      // 过路兵吃过：黑兵刚双步落地 y=3，越过的空格 y=2，白兵在 y=4 斜邻
+      if (ep && ep.side === -1 && y === 4 && Math.abs(x - ep.x) === 1) {
+        pace.push({ x: ep.x, y: ep.y, ep: true, capX: ep.x, capY: ep.capY });
       }
       // 上
       if (y - 1 >= 0 && x >= 0 && !mans[map[y - 1][x]]) {
@@ -527,6 +534,10 @@ export const bylaw = {
           x: x - 1,
           y: y + 1,
         });
+      }
+      // 过路兵吃过：白兵刚双步落地 y=4，越过的空格 y=5，黑兵在 y=5 斜邻
+      if (ep && ep.side === 1 && y === 5 && Math.abs(x - ep.x) === 1) {
+        pace.push({ x: ep.x, y: ep.y, ep: true, capX: ep.x, capY: ep.capY });
       }
       // 下
       if (y + 1 <= 7 && x >= 0 && !mans[map[y + 1][x]]) {

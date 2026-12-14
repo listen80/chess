@@ -54,8 +54,10 @@ var aiCallback = null;
 var pendingPromote = null;   // 升变待选：{ man, eat }
 var history = [];            // 走子历史栈，供悔棋回退
 var reps = {};               // 局面指纹 -> 出现次数（含待走方）
+var ep = null;               // 过路兵目标：{ x, y, capX, capY, side }，无则 null
 
 globalThis.mans = mans;
+globalThis.ep = ep;
 
 // ---------- 素材加载 ----------
 function loadAudio(fn) {
@@ -116,6 +118,8 @@ function buildGame() {
   aiThinking = false;
   history = [];
   reps = {};
+  ep = null;
+  globalThis.ep = ep;
 
   for (var y = 0; y < 8; y++) {
     for (var x = 0; x < 8; x++) {
@@ -140,7 +144,7 @@ function buildGame() {
 
 // 局面指纹：待走方 + 全盘 key；用于三次重复判和
 function positionKey() {
-  var parts = [myturn ? 'w' : 'b'];
+  var parts = [myturn ? 'w' : 'b', ep ? ('ep' + ep.x + ',' + ep.y) : '-'];
   for (var y = 0; y < 8; y++) {
     for (var x = 0; x < 8; x++) parts.push(map[y][x] || '.');
   }
@@ -158,8 +162,19 @@ function decPosition() {
   if (reps[k]) { reps[k]--; if (reps[k] <= 0) delete reps[k]; }
 }
 
-function pushHistory(man, from, to, captured, capturedKey, promo) {
-  history.push({ man: man, from: from, to: to, captured: captured, capturedKey: capturedKey, promo: promo });
+function pushHistory(man, from, to, captured, capturedKey, promo, epCap, epFrom) {
+  history.push({ man: man, from: from, to: to, captured: captured, capturedKey: capturedKey, promo: promo, epCap: epCap, epFrom: epFrom, epBefore: ep });
+}
+
+// 一步走完后刷新过路兵标记：只有刚双步进的兵留下可被吃过的空格
+function updateEp(man, fromY, toY) {
+  if (man.type === 'pawn' && Math.abs(toY - fromY) === 2) {
+    var midY = (fromY + toY) / 2;
+    ep = { x: man.x, y: midY, capX: man.x, capY: toY, side: man.my ? 1 : -1 };
+  } else {
+    ep = null;
+  }
+  globalThis.ep = ep;
 }
 
 // ---------- 选子 / 走子 ----------
@@ -205,7 +220,8 @@ function moveNotation(e) {
 function collectCaptured() {
   var by = { white: [], black: [] };
   history.forEach(function (e) {
-    if (e.captured) by[e.man.my ? 'white' : 'black'].push(PIECE_CN[e.captured.type] || '?');
+    var cap = e.captured || e.epCap;
+    if (cap) by[e.man.my ? 'white' : 'black'].push(PIECE_CN[cap.type] || '?');
   });
   return by;
 }
@@ -284,10 +300,11 @@ function choosePromotion(type) {
   promoteEl.classList.add('hidden');
   applyPromotion(man, type);
   pushHistory(man, from, [man.x, man.y], capMan, capKey, promo);
-  finishMove(man, eat);
+  finishMove(man, eat, from[1], man.y);
 }
 
-function finishMove(man, eat) {
+function finishMove(man, eat, fromY, toY) {
+  updateEp(man, fromY, toY);
   aftergo();
   if (eat) audio.eat && audio.eat(); else audio.move && audio.move();
   draw();
@@ -305,20 +322,36 @@ function finishMove(man, eat) {
 
 function move(man, y, x) {
   var fx = man.x, fy = man.y;
+  var pace = null;
+  for (var i = 0; i < man.paces.length; i++) {
+    if (man.paces[i].y === y && man.paces[i].x === x) { pace = man.paces[i]; break; }
+  }
   var capKey = map[y][x];
   var capMan = capKey ? mans[capKey] : null;
+  var epCap = null, epFrom = null;
+  // 过路兵：被吃兵不在目标格，而在斜后方 capX/capY
+  if (pace && pace.ep) {
+    var epKey = map[pace.capY][pace.capX];
+    epCap = epKey ? mans[epKey] : null;
+    epFrom = [pace.capX, pace.capY];
+    if (epCap) {
+      map[pace.capY][pace.capX] = null;
+      delete mans[epCap.key];
+    }
+    capKey = null; capMan = null;
+  }
   var eat = man.goto(y, x);
   if (reachedPromotion(man)) {
     var promo = { type: man.type, img: man.img, key: man.key, values: man.values };
     man.uncheck();
     preman = null;
-    pendingPromote = { man: man, from: [fx, fy], eat: eat, capMan: capMan, capKey: capKey, promo: promo };
+    pendingPromote = { man: man, from: [fx, fy], eat: eat, capMan: capMan, capKey: capKey, promo: promo, epCap: epCap, epFrom: epFrom };
     openPromote(man);
     draw();
     return;
   }
-  pushHistory(man, [fx, fy], [x, y], capMan, capKey, null);
-  finishMove(man, eat);
+  pushHistory(man, [fx, fy], [x, y], capMan, capKey, null, epCap, epFrom);
+  finishMove(man, eat, fy, y);
 }
 
 // ---------- 将军 / 合法着法（薄封装，纯逻辑在 rules.js） ----------
@@ -415,7 +448,8 @@ function getAlphaBeta(A, B, depth, my) {
   for (var i in mymans) {
     var man = mymans[i];
     // 走法排序：吃子按 MVV-LVA 优先，与 Worker 搜索一致
-    var rawPaces = man.pace();
+    // 兜底搜索的着法回传不带过路兵标记，ep 着法不纳入 AI 候选
+    var rawPaces = man.pace().filter(function (p) { return !p.ep; });
     var paces = rawPaces.map(function (p) {
       var z = map[p.y][p.x];
       var target = z ? mans[z] : null;
@@ -488,6 +522,7 @@ function aiPlay() {
     var eat = man.goto(best.y, best.x);
     maybePromote(man);
     pushHistory(man, [fx, fy], [best.x, best.y], capMan, capKey, promo);
+    updateEp(man, fy, best.y);
     aftergo();
     if (eat) audio.eat && audio.eat(); else audio.move && audio.move();
     draw();
@@ -607,6 +642,10 @@ function undoOne() {
     mans[e.captured.key] = e.captured;
     map[e.to[1]][e.to[0]] = e.capturedKey;
   }
+  if (e.epCap) {
+    mans[e.epCap.key] = e.epCap;
+    map[e.epFrom[1]][e.epFrom[0]] = e.epCap.key;
+  }
   man.x = e.from[0];
   man.y = e.from[1];
   if (e.promo) {
@@ -616,6 +655,8 @@ function undoOne() {
     man.values = e.promo.values;
   }
   map[e.from[1]][e.from[0]] = man.key;
+  ep = e.epBefore || null;
+  globalThis.ep = ep;
   myturn = man.my;
 }
 
