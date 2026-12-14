@@ -15,6 +15,7 @@ import {
   legalPaces as rulesLegalPaces,
   legalMoveCount as rulesLegalCount
 } from "./rules.js";
+import { blip as endBlip } from "./sound.js";
 
 var SIZE = 800;
 var CELL = 100;
@@ -561,6 +562,11 @@ function endGame(winner, reason) {
   endDescEl.textContent = desc;
   statusEl.textContent = title;
   endEl.classList.remove('hidden');
+
+  // 终局音：双人一方胜奏胜音；人机按玩家视角判胜 / 负；和棋奏平和音
+  if (winner === 'draw') endBlip('draw');
+  else if (pvp || winner === 'white') endBlip('win');
+  else endBlip('lose');
 }
 
 function backToTitle() {
