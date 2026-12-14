@@ -484,6 +484,9 @@ this.onmessage = function(e) {
 
 	var value = {};
 
+	// 基础子力价值（走法排序 MVV-LVA 用）
+	var BASE = { pawn: 100, knight: 320, bishop: 330, rook: 500, queen: 900, king: 0 };
+
 	value.pawn = [
 		[100, 100, 100, 100, 100, 100, 100, 100],
 		[75, 75, 75, 75, 75, 75, 75, 75],
@@ -683,9 +686,17 @@ this.onmessage = function(e) {
 		var mymans = getMans(my);
 		for (var i in mymans) {
 			var man = mymans[i];
-			var paces = man.pace();
+			// 走法排序：吃子按 MVV-LVA（被吃子价值×10 − 走子子力）优先，提升 Alpha-Beta 剪枝
+			var rawPaces = man.pace();
+			var paces = rawPaces.map(function(p) {
+				var t = map[p.y][p.x];
+				var target = t ? mans[t] : null;
+				var s = target ? (BASE[target.type] || 0) * 10 - (BASE[man.type] || 0) : 0;
+				return { p: p, s: s };
+			});
+			paces.sort(function(a, b) { return b.s - a.s; });
 			for (var t in paces) {
-				var pace = paces[t];
+				var pace = paces[t].p;
 				var x = man.x;
 				var y = man.y;
 				var eat = man.goto(pace.y, pace.x);
