@@ -240,6 +240,12 @@ function initChess() {
     }
   }
   start();
+  // 兜底：图片解码可能晚于首帧绘制，任一图片就绪后补绘，并延迟再绘一帧，避免棋子丢失
+  Object.keys(imgs).forEach(function (k) {
+    var img = imgs[k];
+    if (!img.complete) img.addEventListener("load", draw);
+  });
+  setTimeout(draw, 300);
 }
 
 function draw() {
