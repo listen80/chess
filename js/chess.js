@@ -1,271 +1,220 @@
-
+/**
+ * 国际象棋 主控制器
+ * - 人机（玩家执白）/ 双人两种模式；Canvas 渲染 + Pointer Events
+ * - 终局：俘获对方国王，或待走方无子可动；兵抵达底线自动升变为后
+ * - 搜索：HTTP 下走独立 Worker，file:// 或 Worker 异常回退主线程 Alpha-Beta
+ */
 import { init_map } from "./map.js";
 import { Man } from "./Man.js";
+import values from "./values.js";
 
-function getValue(my) {
-  var val = 0;
-  var map = globalThis.map;
-  for (var y = 0; y < 8; y++) {
-    for (var x = 0; x < 8; x++) {
-      var z = map[y][x];
-      if (z) {
-        var man = mans[z];
-        var v = man.valueAt(y, x);
-        if (man.my === my) {
-          val += v;
-        } else {
-          val -= v;
-        }
-      }
-    }
-  }
-  return val;
-}
+var SIZE = 800;
+var CELL = 100;
 
-function getMans(my) {
-  var mymans = [];
-  var map = globalThis.map;
-  for (var y = 0; y < 8; y++) {
-    for (var x = 0; x < 8; x++) {
-      var z = map[y][x];
-      if (z) {
-        var man = mans[z];
-        if (man.my === my) {
-          mymans.push(man);
-        }
-      }
-    }
-  }
-  return mymans;
-}
+// ---------- DOM ----------
+var canvas = document.getElementById('board');
+var ctx = canvas.getContext('2d');
+canvas.width = SIZE;
+canvas.height = SIZE;
 
-function getAlphaBeta(A, B, depth, map, my) {
-  var val;
-  var bestpace;
+var statusEl = document.getElementById('status');
+var titleEl = document.getElementById('title');
+var endEl = document.getElementById('end');
+var endTitleEl = document.getElementById('end-title');
+var endDescEl = document.getElementById('end-desc');
 
-  var mymans = getMans(my);
-  for (var i in mymans) {
-    var man = mymans[i];
-    var paces = man.pace();
-    for (var t in paces) {
-      var pace = paces[t];
-      var x = man.x;
-      var y = man.y;
-      var eat = man.goto(pace.y, pace.x);
-      if (depth > 1) {
-        var best = getAlphaBeta(-B, -A, depth - 1, map, !my);
-        if (best) {
-          val = -best.val;
-        } else {
-          val = 9999;
-        }
-      } else {
-        val = getValue(my);
-      }
+// ---------- 状态 ----------
+var audio = {};
+var imgs = {};
+var mans = {};
+var map = null;
+var preman = null;
+var myturn = true;        // true = 白方走子
+var pvp = false;
+var over = false;
+var aiThinking = false;
+var token = 0;            // 代次令牌：重开后丢弃在途 AI 结果
+var aiWorker = null;
+var aiCallback = null;
 
-      man.goto(y, x);
-      map[pace.y][pace.x] = eat;
+globalThis.mans = mans;
 
-      if (val >= B) {
-        return {
-          key: man.key,
-          x: pace.y,
-          y: pace.x,
-          value: B,
-        };
-      }
-      if (val > A) {
-        A = val;
-        bestpace = {
-          key: man.key,
-          y: pace.y,
-          x: pace.x,
-          val: val,
-        };
-      }
-    }
-  }
-  return bestpace;
-}
-
-function clone2Arr(arr) {
-  var a = [];
-  for (var x in arr) {
-    a.push(arr[x].slice());
-  }
-  return a;
-}
-
+// ---------- 素材加载 ----------
 function loadAudio(fn) {
-  var arr = ["fail", "check", "eat", "move"];
+  var arr = ['fail', 'check', 'eat', 'move'];
   var done = false;
-  function finish() {
-    if (done) return;
-    done = true;
-    fn && fn();
-  }
+  function finish() { if (done) return; done = true; fn && fn(); }
   arr.forEach(function (key) {
-    var t = document.createElement("audio");
-    t.preload = "auto";
+    var t = document.createElement('audio');
+    t.preload = 'auto';
     var settled = false;
     var settle = function () {
       if (settled) return;
       settled = true;
-      audio[key] = function () {
-        t.play().catch(function () {});
-      };
+      audio[key] = function () { t.play().catch(function () {}); };
       finish();
     };
-    t.addEventListener("canplaythrough", settle);
-    t.addEventListener("error", settle);
-    t.src = "audio/" + key + ".ogg";
+    t.addEventListener('canplaythrough', settle);
+    t.addEventListener('error', settle);
+    t.src = 'audio/' + key + '.ogg';
   });
   setTimeout(finish, 1200);
 }
 
 function loadImage(fn) {
   var imgsList = [
-    "black_rook",
-    "black_knight",
-    "black_bishop",
-    "black_queen",
-    "black_king",
-    "black_pawn",
-    "white_pawn",
-    "white_rook",
-    "white_knight",
-    "white_bishop",
-    "white_queen",
-    "white_king",
+    'black_rook', 'black_knight', 'black_bishop', 'black_queen', 'black_king', 'black_pawn',
+    'white_pawn', 'white_rook', 'white_knight', 'white_bishop', 'white_queen', 'white_king'
   ];
   var pending = imgsList.length;
   var done = false;
-  function finish() {
-    if (done) return;
-    done = true;
-    fn && fn();
-  }
-  function one() {
-    pending--;
-    if (pending <= 0) finish();
-  }
+  function finish() { if (done) return; done = true; fn && fn(); }
+  function one() { pending--; if (pending <= 0) finish(); }
   imgsList.forEach(function (key) {
-    var img = document.createElement("img");
+    var img = document.createElement('img');
     imgs[key] = img;
     img.onload = one;
     img.onerror = one;
-    img.src = "images/" + key + "_3.png";
+    img.src = 'images/' + key + '_3.png';
   });
   setTimeout(finish, 1500);
 }
 
-function select(man) {
-  if (preman) {
-    preman.uncheck();
-  }
-  preman = man;
-  man.check();
+// ---------- 局面构建 ----------
+function clone2Arr(arr) {
+  var a = [];
+  for (var x in arr) a.push(arr[x].slice());
+  return a;
 }
 
-function unselect() {
-  if (preman) {
-    preman.uncheck();
-  }
+function buildGame() {
+  map = clone2Arr(init_map);
+  mans = {};
+  globalThis.mans = mans;
+  globalThis.map = map;
   preman = null;
-}
-
-function aftergo(key) {
-  myturn = !myturn;
-  unselect();
-  if (key) {
-    audio.eat();
-  } else {
-    audio.move();
-  }
-}
-
-function move(man, y, x) {
-  var eat = man.goto(y, x);
-  aftergo(eat);
-  draw();
-  if (!pvp) {
-    setTimeout(AIplay, 20);
-  }
-}
-
-function initChess() {
-  document.body.appendChild(canvas);
-  canvas.onclick = function (event) {
-    var x = (event.offsetX / 100) | 0;
-    var y = (event.offsetY / 100) | 0;
-    if (y < 0 || y > 7 || x < 0 || x > 7) return;
-    if (myturn !== true && !pvp) return;
-
-    var z = globalThis.map[y][x];
-    var clicked = z ? mans[z] : null;
-
-    if (preman) {
-      if (clicked === preman) {
-        unselect();
-      } else if (clicked && clicked.my === myturn) {
-        select(clicked);
-      } else if (preman.ablego(y, x)) {
-        move(preman, y, x);
-        return;
-      } else {
-        audio.fail();
-      }
-      draw();
-    } else if (clicked && clicked.my === myturn) {
-      select(clicked);
-      draw();
-    }
-  };
+  myturn = true;
+  over = false;
+  aiThinking = false;
 
   for (var y = 0; y < 8; y++) {
     for (var x = 0; x < 8; x++) {
-      var key = init_map[y][x];
+      var key = map[y][x];
       if (key) {
-        var info = key.split("_");
+        var info = key.split('_');
         var man = new Man({
-          x,
-          y,
-          my: info[0] === "white",
+          x: x, y: y,
+          my: info[0] === 'white',
           type: info[1],
-          img: imgs[info[0] + "_" + info[1]],
-          key: key,
+          img: imgs[info[0] + '_' + info[1]],
+          key: key
         });
         mans[key] = man;
       }
     }
   }
-  start();
-  // 兜底：图片解码可能晚于首帧绘制，任一图片就绪后补绘，并延迟再绘一帧，避免棋子丢失
-  Object.keys(imgs).forEach(function (k) {
-    var img = imgs[k];
-    if (!img.complete) img.addEventListener("load", draw);
-  });
-  setTimeout(draw, 300);
+  draw();
 }
 
-function draw() {
-  ctx.clearRect(0, 0, 800, 800);
+// ---------- 选子 / 走子 ----------
+function select(man) {
+  if (preman) preman.uncheck();
+  preman = man;
+  man.check();
+}
+
+function unselect() {
+  if (preman) preman.uncheck();
+  preman = null;
+}
+
+function aftergo() {
+  myturn = !myturn;
+  unselect();
+}
+
+// 兵抵达底线自动升变为后
+function maybePromote(man) {
+  var reach = man.my ? 0 : 7;
+  if (man.type !== 'pawn' || man.y !== reach) return;
+  var color = man.my ? 'white' : 'black';
+  man.type = 'queen';
+  man.img = imgs[color + '_queen'];
+  man.key = color + '_queen_promo';
+  man.values = man.my ? values.queen : values.queen.slice().reverse();
+  map[man.y][man.x] = man.key;
+}
+
+function move(man, y, x) {
+  var eat = man.goto(y, x);
+  maybePromote(man);
+  aftergo();
+  if (eat) audio.eat && audio.eat(); else audio.move && audio.move();
+  draw();
+  checkEnd();
+  // 人机模式下玩家执白，白方走后由 AI（黑方）应招
+  if (!over && !pvp && man.my) aiPlay();
+  else if (!over) setStatus('play');
+}
+
+// ---------- 终局判定 ----------
+function findKing(sideMy) {
   for (var y = 0; y < 8; y++) {
     for (var x = 0; x < 8; x++) {
-      ctx.fillStyle = (y ^ x) % 2 ? "#222" : "#fff";
-      ctx.fillRect(x * 100, y * 100, 100, 100);
-      var z = globalThis.map[y][x];
+      var z = map[y][x];
+      if (z) {
+        var m = mans[z];
+        if (m.my === sideMy && m.type === 'king') return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasAnyMove(sideMy) {
+  for (var y = 0; y < 8; y++) {
+    for (var x = 0; x < 8; x++) {
+      var z = map[y][x];
+      if (z) {
+        var m = mans[z];
+        if (m.my === sideMy && m.pace().length > 0) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function checkEnd() {
+  var white = findKing(true);
+  var black = findKing(false);
+  if (!black) return endGame(white ? 'white' : 'draw');
+  if (!white) return endGame(black ? 'black' : 'draw');
+  // 简化：待走方无子可动判负（未区分将军 / 困毙）
+  if (!hasAnyMove(myturn)) return endGame(myturn ? 'black' : 'white');
+  return null;
+}
+
+// ---------- 渲染 ----------
+function draw() {
+  ctx.clearRect(0, 0, SIZE, SIZE);
+  if (!map) return;
+  for (var y = 0; y < 8; y++) {
+    for (var x = 0; x < 8; x++) {
+      ctx.fillStyle = (y ^ x) % 2 ? '#222' : '#fff';
+      ctx.fillRect(x * CELL, y * CELL, CELL, CELL);
+      var z = map[y][x];
       if (z) {
         var man = mans[z];
+        if (!man) continue;
         if (man.checked) {
           ctx.beginPath();
           ctx.lineWidth = 4;
-          ctx.strokeStyle = "lime";
-          ctx.arc(x * 100 + 50, y * 100 + 50, 40, 0, Math.PI * 2);
+          ctx.strokeStyle = 'lime';
+          ctx.arc(x * CELL + 50, y * CELL + 50, 40, 0, Math.PI * 2);
           ctx.closePath();
           ctx.stroke();
         }
-        ctx.drawImage(man.img, x * 100 + 18, y * 100 + 18, 64, 64);
+        if (man.img) ctx.drawImage(man.img, x * CELL + 18, y * CELL + 18, 64, 64);
       }
     }
   }
@@ -274,80 +223,216 @@ function draw() {
       var p = preman.paces[i];
       ctx.beginPath();
       ctx.lineWidth = 4;
-      ctx.fillStyle = "lime";
-      ctx.arc(p.x * 100 + 50, p.y * 100 + 50, 8, 0, Math.PI * 2);
+      ctx.fillStyle = 'lime';
+      ctx.arc(p.x * CELL + 50, p.y * CELL + 50, 8, 0, Math.PI * 2);
       ctx.closePath();
       ctx.stroke();
     }
   }
 }
 
-function start(isPvp) {
-  pvp = isPvp;
-  globalThis.map = clone2Arr(init_map);
-  unselect();
-  draw();
-}
-
-const AI = (function () {
-  if (location.protocol === "file:") {
-    return function (data, callback) {
-      callback &&
-        callback(getAlphaBeta(-9999, 9999, data.depth, data.map, data.my));
-    };
-  } else {
-    var worker = new Worker("js/worker.js");
-    return function (data, callback) {
-      worker.onmessage = function (event) {
-        callback && callback(event.data);
-      };
-      worker.postMessage(data);
-    };
-  }
-})();
-
-function AIplay() {
-  AI({ map: globalThis.map, depth: 3, my: false }, function (bestpace) {
-    if (!bestpace || !mans[bestpace.key]) {
-      draw();
-      return;
+// ---------- 搜索（Alpha-Beta，主线程兜底） ----------
+function getValue(my) {
+  var val = 0;
+  for (var y = 0; y < 8; y++) {
+    for (var x = 0; x < 8; x++) {
+      var z = map[y][x];
+      if (z) {
+        var man = mans[z];
+        var v = man.valueAt(y, x);
+        val += man.my === my ? v : -v;
+      }
     }
-    var eat = mans[bestpace.key].goto(bestpace.y, bestpace.x);
-    aftergo(eat);
+  }
+  return val;
+}
+
+function getMans(my) {
+  var mymans = [];
+  for (var y = 0; y < 8; y++) {
+    for (var x = 0; x < 8; x++) {
+      var z = map[y][x];
+      if (z && mans[z].my === my) mymans.push(mans[z]);
+    }
+  }
+  return mymans;
+}
+
+function getAlphaBeta(A, B, depth, my) {
+  var val, bestpace;
+  var mymans = getMans(my);
+  for (var i in mymans) {
+    var man = mymans[i];
+    var paces = man.pace();
+    for (var t in paces) {
+      var pace = paces[t];
+      var ox = man.x, oy = man.y;
+      var eat = man.goto(pace.y, pace.x);
+      if (depth > 1) {
+        var best = getAlphaBeta(-B, -A, depth - 1, !my);
+        val = best ? -best.val : 9999;
+      } else {
+        val = getValue(my);
+      }
+      man.goto(oy, ox);
+      map[pace.y][pace.x] = eat;
+
+      if (val >= B) return { key: man.key, x: pace.y, y: pace.x, value: B };
+      if (val > A) {
+        A = val;
+        bestpace = { key: man.key, y: pace.y, x: pace.x, val: val };
+      }
+    }
+  }
+  return bestpace;
+}
+
+// ---------- AI ----------
+function ensureWorker() {
+  if (aiWorker) return;
+  aiWorker = new Worker('js/worker.js');
+  aiWorker.onmessage = function (e) {
+    var cb = aiCallback;
+    aiCallback = null;
+    cb && cb(e.data);
+  };
+  aiWorker.onerror = function () {
+    var cb = aiCallback;
+    aiCallback = null;
+    // Worker 异常回退主线程同步搜索
+    cb && cb(getAlphaBeta(-9999, 9999, 3, false));
+  };
+}
+
+function aiPlay() {
+  aiThinking = true;
+  setStatus('thinking');
+  var myToken = token;
+
+  var apply = function (best) {
+    if (myToken !== token || over) { aiThinking = false; return; }
+    aiThinking = false;
+    if (!best || !mans[best.key]) { draw(); return; }
+    var man = mans[best.key];
+    var eat = man.goto(best.y, best.x);
+    maybePromote(man);
+    aftergo();
+    if (eat) audio.eat && audio.eat(); else audio.move && audio.move();
     draw();
-  });
+    checkEnd();
+    if (!over) setStatus('play');
+  };
+
+  var data = { map: clone2Arr(map), depth: 3, my: false };
+  if (location.protocol === 'file:') {
+    setTimeout(function () { apply(getAlphaBeta(-9999, 9999, 3, false)); }, 10);
+    return;
+  }
+  ensureWorker();
+  aiCallback = apply;
+  aiWorker.postMessage(data);
 }
 
-var w = 800;
-var h = 800;
-var canvas = document.createElement("canvas");
-var ctx = canvas.getContext("2d");
-canvas.height = h;
-canvas.width = w;
-var audio = {};
-var imgs = {};
-var mans = {};
-var preman = null;
-var myturn = true;
-var pvp = false;
+// ---------- 流程 ----------
+function setStatus(kind) {
+  statusEl.className = 'status';
+  if (kind === 'thinking') {
+    statusEl.classList.add('thinking');
+    statusEl.textContent = 'AI 思考中…';
+  } else if (kind === 'play') {
+    statusEl.textContent = pvp ? (myturn ? '轮到白方' : '轮到黑方') : '轮到你（白）';
+  } else if (kind === 'over') {
+    statusEl.classList.add('over');
+  } else {
+    statusEl.textContent = '国际象棋';
+  }
+}
 
-globalThis.mans = mans;
-globalThis.__debug = {
-  get mans() { return mans; },
-  get map() { return globalThis.map; },
-  get preman() { return preman; },
-  get myturn() { return myturn; },
-  get pvp() { return pvp; },
-  select: select,
-  unselect: unselect,
-};
+function startGame(usePvp) {
+  token++;
+  pvp = usePvp;
+  buildGame();
+  titleEl.classList.add('hidden');
+  endEl.classList.add('hidden');
+  setStatus('play');
+}
 
-function init() {
-  loadAudio(function () {
-    loadImage(function () {
-      initChess();
+function endGame(winner) {
+  over = true;
+  aiThinking = false;
+  setStatus('over');
+  var title, desc;
+  if (winner === 'draw') {
+    title = '平局';
+    desc = '双方均无胜算。';
+  } else if (winner === 'white') {
+    title = pvp ? '白方胜利' : '你赢了！';
+    desc = pvp ? '白方俘获对方国王。' : '你俘获了对方国王，漂亮的一局。';
+  } else {
+    title = pvp ? '黑方胜利' : 'AI 获胜';
+    desc = pvp ? '黑方俘获对方国王。' : '国王被俘获，再来一局扳回来。';
+  }
+  endTitleEl.textContent = title;
+  endDescEl.textContent = desc;
+  statusEl.textContent = title;
+  endEl.classList.remove('hidden');
+}
+
+function backToTitle() {
+  token++;
+  over = true;
+  aiThinking = false;
+  endEl.classList.add('hidden');
+  titleEl.classList.remove('hidden');
+  setStatus('');
+}
+
+// ---------- 输入 ----------
+canvas.addEventListener('pointerdown', function (e) {
+  e.preventDefault();
+  if (over) return;
+  if (!pvp && myturn !== true) return;
+
+  var rect = canvas.getBoundingClientRect();
+  var x = Math.floor((e.clientX - rect.left) / rect.width * 8);
+  var y = Math.floor((e.clientY - rect.top) / rect.height * 8);
+  if (y < 0 || y > 7 || x < 0 || x > 7) return;
+
+  var z = map[y][x];
+  var clicked = z ? mans[z] : null;
+
+  if (preman) {
+    if (clicked === preman) {
+      unselect();
+    } else if (clicked && clicked.my === myturn) {
+      select(clicked);
+    } else if (preman.ablego(y, x)) {
+      move(preman, y, x);
+      return;
+    } else {
+      audio.fail && audio.fail();
+    }
+    draw();
+  } else if (clicked && clicked.my === myturn) {
+    select(clicked);
+    draw();
+  }
+});
+
+document.getElementById('mode-ai').addEventListener('click', function () { startGame(false); });
+document.getElementById('mode-pvp').addEventListener('click', function () { startGame(true); });
+document.getElementById('again').addEventListener('click', function () { startGame(pvp); });
+document.getElementById('restart').addEventListener('click', function () { startGame(pvp); });
+document.getElementById('back-title').addEventListener('click', backToTitle);
+
+// ---------- 启动 ----------
+loadAudio(function () {
+  loadImage(function () {
+    // 图片解码晚于首帧时补绘一次
+    Object.keys(imgs).forEach(function (k) {
+      var img = imgs[k];
+      if (!img.complete) img.addEventListener('load', draw);
     });
+    setTimeout(draw, 300);
   });
-}
-
-init();
+});
