@@ -32,6 +32,7 @@ var endTitleEl = document.getElementById('end-title');
 var endDescEl = document.getElementById('end-desc');
 var promoteEl = document.getElementById('promote');
 var promoteBtnsEl = document.getElementById('promote-btns');
+var capturedEl = document.getElementById('captured');
 
 // ---------- 状态 ----------
 var audio = {};
@@ -129,6 +130,7 @@ function buildGame() {
     }
   }
   reps[positionKey()] = 1;
+  renderCaptured();
   draw();
 }
 
@@ -181,6 +183,54 @@ var PROMO_TYPES = [
   { type: 'knight', label: '马' },
   { type: 'bishop', label: '象' }
 ];
+
+var PIECE_LETTER = { pawn: '', rook: 'R', knight: 'N', bishop: 'B', queen: 'Q', king: 'K' };
+var PIECE_CN = { queen: '后', rook: '车', bishop: '象', knight: '马', pawn: '兵', king: '王' };
+
+function sq(x, y) { return 'abcdefgh'[x] + (8 - y); }
+
+// 单步记谱：兵种字母 + 吃子 x + 目标格 + 升变后缀
+function moveNotation(e) {
+  var letter = PIECE_LETTER[e.promo ? 'pawn' : e.man.type] || '';
+  var cap = e.captured ? 'x' : '';
+  var promo = e.promo ? '=' + PIECE_LETTER[e.man.type] : '';
+  return letter + cap + sq(e.to[0], e.to[1]) + promo;
+}
+
+// 按当前历史栈汇总双方吃子（悔棋后同步回退）
+function collectCaptured() {
+  var by = { white: [], black: [] };
+  history.forEach(function (e) {
+    if (e.captured) by[e.man.my ? 'white' : 'black'].push(PIECE_CN[e.captured.type] || '?');
+  });
+  return by;
+}
+
+function renderCaptured() {
+  if (!capturedEl) return;
+  var by = collectCaptured();
+  var fmt = function (arr) { return arr.length ? arr.join(' ') : '—'; };
+  capturedEl.textContent = '白吃: ' + fmt(by.white) + ' 黑吃: ' + fmt(by.black);
+}
+
+function exportRecord() {
+  if (!history.length) return;
+  var lines = ['国际象棋棋谱', '共 ' + history.length + ' 手', ''];
+  for (var i = 0; i < history.length; i += 2) {
+    var w = history[i], b = history[i + 1];
+    lines.push((i / 2 + 1) + '. ' + moveNotation(w) + (b ? ' ' + moveNotation(b) : ''));
+  }
+  var by = collectCaptured();
+  lines.push('', '白方吃子: ' + (by.white.join(' ') || '无'), '黑方吃子: ' + (by.black.join(' ') || '无'));
+  var blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+  var a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'chess-record.txt';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(a.href);
+}
 
 function reachedPromotion(man) {
   var reach = man.my ? 0 : 7;
@@ -237,6 +287,7 @@ function finishMove(man, eat) {
   aftergo();
   if (eat) audio.eat && audio.eat(); else audio.move && audio.move();
   draw();
+  renderCaptured();
   recordPosition();
   checkEnd();
   if (!over) {
@@ -428,6 +479,7 @@ function aiPlay() {
     aftergo();
     if (eat) audio.eat && audio.eat(); else audio.move && audio.move();
     draw();
+    renderCaptured();
     recordPosition();
     checkEnd();
     if (!over) {
@@ -522,6 +574,7 @@ function undo() {
   promoteEl.classList.add('hidden');
   endEl.classList.add('hidden');
   draw();
+  renderCaptured();
   setStatus('play');
 }
 
@@ -587,6 +640,7 @@ document.getElementById('mode-pvp').addEventListener('click', function () { star
 document.getElementById('again').addEventListener('click', function () { startGame(pvp); });
 document.getElementById('restart').addEventListener('click', function () { startGame(pvp); });
 document.getElementById('undo').addEventListener('click', undo);
+document.getElementById('export').addEventListener('click', exportRecord);
 document.getElementById('back-title').addEventListener('click', backToTitle);
 
 // ---------- 启动 ----------
