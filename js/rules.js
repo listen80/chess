@@ -56,9 +56,11 @@ export function leavesKingInCheck(map, mans, man, ty, tx, pace) {
 }
 
 export function legalPaces(map, mans, man) {
-  return man.pace().filter(function (p) {
+  var paces = man.pace().filter(function (p) {
     return !leavesKingInCheck(map, mans, man, p.y, p.x, p);
   });
+  if (man.type === 'king') paces = paces.concat(castlePaces(map, mans, man));
+  return paces;
 }
 
 export function legalMoveCount(map, mans, sideMy) {
@@ -68,4 +70,34 @@ export function legalMoveCount(map, mans, sideMy) {
     if (m.my === sideMy) n += legalPaces(map, mans, m).length;
   }
   return n;
+}
+
+// 王车易位：王与对应车仍在初始位、中间格空、王当前/途经/落点均不受攻击。
+// 返回标记 castle 的着法 { x,y,castle:'K'|'Q',rookFrom:[x,y],rookTo:[x,y] }
+function castlePaces(map, mans, man) {
+  var out = [];
+  if (man.type !== 'king') return out;
+  var my = man.my;
+  var row = my ? 7 : 0;
+  if (man.y !== row || man.x !== 4) return out;
+  if (isKingInCheck(map, mans, my)) return out; // 王被将军不能易位
+  var enemy = !my;
+
+  // 王翼：车在 x=7，中间 x=5/6 空，王途经 x=5、落点 x=6 不受攻
+  var rookK = map[row][7];
+  if (rookK && mans[rookK] && mans[rookK].my === my && mans[rookK].type === 'rook' &&
+    !map[row][5] && !map[row][6] &&
+    !isSquareAttacked(map, mans, enemy, row, 5) &&
+    !isSquareAttacked(map, mans, enemy, row, 6)) {
+    out.push({ x: 6, y: row, castle: 'K', rookFrom: [7, row], rookTo: [5, row] });
+  }
+  // 后翼：车在 x=0，中间 x=1/2/3 空，王途经 x=3、落点 x=2 不受攻
+  var rookQ = map[row][0];
+  if (rookQ && mans[rookQ] && mans[rookQ].my === my && mans[rookQ].type === 'rook' &&
+    !map[row][1] && !map[row][2] && !map[row][3] &&
+    !isSquareAttacked(map, mans, enemy, row, 3) &&
+    !isSquareAttacked(map, mans, enemy, row, 2)) {
+    out.push({ x: 2, y: row, castle: 'Q', rookFrom: [0, row], rookTo: [3, row] });
+  }
+  return out;
 }

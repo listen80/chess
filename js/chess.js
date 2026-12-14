@@ -162,8 +162,8 @@ function decPosition() {
   if (reps[k]) { reps[k]--; if (reps[k] <= 0) delete reps[k]; }
 }
 
-function pushHistory(man, from, to, captured, capturedKey, promo, epCap, epFrom) {
-  history.push({ man: man, from: from, to: to, captured: captured, capturedKey: capturedKey, promo: promo, epCap: epCap, epFrom: epFrom, epBefore: ep });
+function pushHistory(man, from, to, captured, capturedKey, promo, epCap, epFrom, castleRook, rookFrom, rookTo) {
+  history.push({ man: man, from: from, to: to, captured: captured, capturedKey: capturedKey, promo: promo, epCap: epCap, epFrom: epFrom, castleRook: castleRook, rookFrom: rookFrom, rookTo: rookTo, epBefore: ep });
 }
 
 // 一步走完后刷新过路兵标记：只有刚双步进的兵留下可被吃过的空格
@@ -210,6 +210,7 @@ function sq(x, y) { return 'abcdefgh'[x] + (8 - y); }
 
 // 单步记谱：兵种字母 + 吃子 x + 目标格 + 升变后缀
 function moveNotation(e) {
+  if (e.castleRook) return e.rookFrom[0] === 7 ? 'O-O' : 'O-O-O';
   var letter = PIECE_LETTER[e.promo ? 'pawn' : e.man.type] || '';
   var cap = e.captured ? 'x' : '';
   var promo = e.promo ? '=' + PIECE_LETTER[e.man.type] : '';
@@ -329,6 +330,7 @@ function move(man, y, x) {
   var capKey = map[y][x];
   var capMan = capKey ? mans[capKey] : null;
   var epCap = null, epFrom = null;
+  var castleRook = null, rookFrom = null, rookTo = null;
   // 过路兵：被吃兵不在目标格，而在斜后方 capX/capY
   if (pace && pace.ep) {
     var epKey = map[pace.capY][pace.capX];
@@ -341,6 +343,14 @@ function move(man, y, x) {
     capKey = null; capMan = null;
   }
   var eat = man.goto(y, x);
+  // 王车易位：王到位后把对应车挪到易位侧
+  if (pace && pace.castle) {
+    var rk = map[pace.rookFrom[1]][pace.rookFrom[0]];
+    castleRook = rk ? mans[rk] : null;
+    rookFrom = pace.rookFrom.slice();
+    rookTo = pace.rookTo.slice();
+    if (castleRook) castleRook.goto(rookTo[1], rookTo[0]);
+  }
   if (reachedPromotion(man)) {
     var promo = { type: man.type, img: man.img, key: man.key, values: man.values };
     man.uncheck();
@@ -350,7 +360,7 @@ function move(man, y, x) {
     draw();
     return;
   }
-  pushHistory(man, [fx, fy], [x, y], capMan, capKey, null, epCap, epFrom);
+  pushHistory(man, [fx, fy], [x, y], capMan, capKey, null, epCap, epFrom, castleRook, rookFrom, rookTo);
   finishMove(man, eat, fy, y);
 }
 
@@ -448,8 +458,8 @@ function getAlphaBeta(A, B, depth, my) {
   for (var i in mymans) {
     var man = mymans[i];
     // 走法排序：吃子按 MVV-LVA 优先，与 Worker 搜索一致
-    // 兜底搜索的着法回传不带过路兵标记，ep 着法不纳入 AI 候选
-    var rawPaces = man.pace().filter(function (p) { return !p.ep; });
+    // 兜底搜索的着法回传不带过路兵 / 易位标记，这类着法不纳入 AI 候选
+    var rawPaces = man.pace().filter(function (p) { return !p.ep && !p.castle; });
     var paces = rawPaces.map(function (p) {
       var z = map[p.y][p.x];
       var target = z ? mans[z] : null;
@@ -645,6 +655,12 @@ function undoOne() {
   if (e.epCap) {
     mans[e.epCap.key] = e.epCap;
     map[e.epFrom[1]][e.epFrom[0]] = e.epCap.key;
+  }
+  if (e.castleRook) {
+    e.castleRook.x = e.rookFrom[0];
+    e.castleRook.y = e.rookFrom[1];
+    map[e.rookTo[1]][e.rookTo[0]] = null;
+    map[e.rookFrom[1]][e.rookFrom[0]] = e.castleRook.key;
   }
   man.x = e.from[0];
   man.y = e.from[1];
