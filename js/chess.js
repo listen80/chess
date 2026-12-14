@@ -47,6 +47,8 @@ var token = 0;            // 代次令牌：重开后丢弃在途 AI 结果
 var aiWorker = null;
 var aiCallback = null;
 var pendingPromote = null;   // 升变待选：{ man, eat }
+var history = [];            // 走子历史栈，供悔棋回退
+var reps = {};               // 局面指纹 -> 出现次数（含待走方）
 
 globalThis.mans = mans;
 
@@ -107,6 +109,8 @@ function buildGame() {
   myturn = true;
   over = false;
   aiThinking = false;
+  history = [];
+  reps = {};
 
   for (var y = 0; y < 8; y++) {
     for (var x = 0; x < 8; x++) {
@@ -124,7 +128,32 @@ function buildGame() {
       }
     }
   }
+  reps[positionKey()] = 1;
   draw();
+}
+
+// 局面指纹：待走方 + 全盘 key；用于三次重复判和
+function positionKey() {
+  var parts = [myturn ? 'w' : 'b'];
+  for (var y = 0; y < 8; y++) {
+    for (var x = 0; x < 8; x++) parts.push(map[y][x] || '.');
+  }
+  return parts.join('|');
+}
+
+function recordPosition() {
+  var k = positionKey();
+  reps[k] = (reps[k] || 0) + 1;
+  if (reps[k] >= 3) endGame('draw', 'repetition');
+}
+
+function decPosition() {
+  var k = positionKey();
+  if (reps[k]) { reps[k]--; if (reps[k] <= 0) delete reps[k]; }
+}
+
+function pushHistory(man, from, to, captured, capturedKey, promo) {
+  history.push({ man: man, from: from, to: to, captured: captured, capturedKey: capturedKey, promo: promo });
 }
 
 // ---------- 选子 / 走子 ----------
@@ -193,9 +222,14 @@ function choosePromotion(type) {
   if (!pendingPromote) return;
   var man = pendingPromote.man;
   var eat = pendingPromote.eat;
+  var from = pendingPromote.from;
+  var capMan = pendingPromote.capMan;
+  var capKey = pendingPromote.capKey;
+  var promo = pendingPromote.promo;
   pendingPromote = null;
   promoteEl.classList.add('hidden');
   applyPromotion(man, type);
+  pushHistory(man, from, [man.x, man.y], capMan, capKey, promo);
   finishMove(man, eat);
 }
 
@@ -203,6 +237,7 @@ function finishMove(man, eat) {
   aftergo();
   if (eat) audio.eat && audio.eat(); else audio.move && audio.move();
   draw();
+  recordPosition();
   checkEnd();
   if (!over) {
     var checked = isKingInCheck(myturn);
@@ -214,15 +249,20 @@ function finishMove(man, eat) {
 }
 
 function move(man, y, x) {
+  var fx = man.x, fy = man.y;
+  var capKey = map[y][x];
+  var capMan = capKey ? mans[capKey] : null;
   var eat = man.goto(y, x);
   if (reachedPromotion(man)) {
+    var promo = { type: man.type, img: man.img, key: man.key, values: man.values };
     man.uncheck();
     preman = null;
-    pendingPromote = { man: man, eat: eat };
+    pendingPromote = { man: man, from: [fx, fy], eat: eat, capMan: capMan, capKey: capKey, promo: promo };
     openPromote(man);
     draw();
     return;
   }
+  pushHistory(man, [fx, fy], [x, y], capMan, capKey, null);
   finishMove(man, eat);
 }
 
@@ -376,11 +416,19 @@ function aiPlay() {
     aiThinking = false;
     if (!best || !mans[best.key]) { draw(); return; }
     var man = mans[best.key];
+    var fx = man.x, fy = man.y;
+    var capKey = map[best.y][best.x];
+    var capMan = capKey ? mans[capKey] : null;
+    var promo = man.type === 'pawn' && reachedPromotion(man)
+      ? { type: man.type, img: man.img, key: man.key, values: man.values }
+      : null;
     var eat = man.goto(best.y, best.x);
     maybePromote(man);
+    pushHistory(man, [fx, fy], [best.x, best.y], capMan, capKey, promo);
     aftergo();
     if (eat) audio.eat && audio.eat(); else audio.move && audio.move();
     draw();
+    recordPosition();
     checkEnd();
     if (!over) {
       var checked = isKingInCheck(myturn);
@@ -427,6 +475,7 @@ function startGame(usePvp) {
 }
 
 function endGame(winner, reason) {
+  if (over) return;
   over = true;
   aiThinking = false;
   pendingPromote = null;
@@ -435,7 +484,9 @@ function endGame(winner, reason) {
   var title, desc;
   if (winner === 'draw') {
     title = '平局';
-    desc = reason === 'stalemate' ? '无子可动，困毙和棋。' : '双方均无胜算。';
+    desc = reason === 'stalemate' ? '无子可动，困毙和棋。'
+      : reason === 'repetition' ? '三次重复局面，判和。'
+      : '双方均无胜算。';
   } else if (winner === 'white') {
     title = pvp ? '白方胜利' : '你赢了！';
     desc = reason === 'checkmate' ? '白方将死黑方。' : reason === 'capture' ? '白方俘获对方国王。' : '白方获胜。';
@@ -458,6 +509,44 @@ function backToTitle() {
   endEl.classList.add('hidden');
   titleEl.classList.remove('hidden');
   setStatus('');
+}
+
+// 悔棋：人机撤 AI 一步 + 玩家一步；双人撤一步
+function undo() {
+  if (aiThinking || pendingPromote || !history.length) return;
+  undoOne();
+  if (!pvp && history.length) undoOne();
+  over = false;
+  preman = null;
+  pendingPromote = null;
+  promoteEl.classList.add('hidden');
+  endEl.classList.add('hidden');
+  draw();
+  setStatus('play');
+}
+
+function undoOne() {
+  var e = history.pop();
+  if (!e) return;
+  decPosition();
+  var man = e.man;
+  map[e.to[1]][e.to[0]] = null;
+  if (e.captured) {
+    e.captured.x = e.to[0];
+    e.captured.y = e.to[1];
+    mans[e.captured.key] = e.captured;
+    map[e.to[1]][e.to[0]] = e.capturedKey;
+  }
+  man.x = e.from[0];
+  man.y = e.from[1];
+  if (e.promo) {
+    man.type = e.promo.type;
+    man.img = e.promo.img;
+    man.key = e.promo.key;
+    man.values = e.promo.values;
+  }
+  map[e.from[1]][e.from[0]] = man.key;
+  myturn = man.my;
 }
 
 // ---------- 输入 ----------
@@ -497,6 +586,7 @@ document.getElementById('mode-ai').addEventListener('click', function () { start
 document.getElementById('mode-pvp').addEventListener('click', function () { startGame(true); });
 document.getElementById('again').addEventListener('click', function () { startGame(pvp); });
 document.getElementById('restart').addEventListener('click', function () { startGame(pvp); });
+document.getElementById('undo').addEventListener('click', undo);
 document.getElementById('back-title').addEventListener('click', backToTitle);
 
 // ---------- 启动 ----------
