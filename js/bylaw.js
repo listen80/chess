@@ -495,6 +495,13 @@ export const bylaw = {
           x: x,
           y: y - 1,
         });
+        // 首步两格：白方初始排 y=6，中间格与目标格均空
+        if (y === 6 && y - 2 >= 0 && !mans[map[y - 2][x]]) {
+          pace.push({
+            x: x,
+            y: y - 2,
+          });
+        }
       }
     } else {
       // 右下
@@ -527,6 +534,13 @@ export const bylaw = {
           x: x,
           y: y + 1,
         });
+        // 首步两格：黑方初始排 y=1，中间格与目标格均空
+        if (y === 1 && y + 2 <= 7 && !mans[map[y + 2][x]]) {
+          pace.push({
+            x: x,
+            y: y + 2,
+          });
+        }
       }
     }
 

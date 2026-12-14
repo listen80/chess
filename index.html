@@ -123,6 +123,9 @@
 
     .result-title { font-size: 30px; font-weight: bold; }
 
+    #promote button img { width: 56px; height: 56px; display: block; }
+    #promote button { padding: 10px; }
+
     @media (max-width: 480px) {
       .overlay h1 { font-size: 26px; }
       .hud .status { font-size: 14px; }
@@ -153,6 +156,11 @@
       <div id="end-title" class="result-title"></div>
       <p id="end-desc"></p>
       <button id="again" type="button" class="primary">再来一局</button>
+    </div>
+
+    <div id="promote" class="overlay hidden">
+      <p>兵抵达底线，选择升变棋子</p>
+      <div id="promote-btns" class="menu-btns"></div>
     </div>
   </div>
 

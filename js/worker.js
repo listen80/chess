@@ -427,6 +427,12 @@ this.onmessage = function(e) {
 						x: x,
 						y: y - 1
 					})
+					if (y === 6 && y - 2 >= 0 && (!mans[map[y - 2][x]])) {
+						pace.push({
+							x: x,
+							y: y - 2
+						})
+					}
 				};
 			} else {
 				// 右下
@@ -449,6 +455,12 @@ this.onmessage = function(e) {
 						x: x,
 						y: y + 1
 					})
+					if (y === 1 && y + 2 <= 7 && (!mans[map[y + 2][x]])) {
+						pace.push({
+							x: x,
+							y: y + 2
+						})
+					}
 				};
 			}
 
@@ -600,6 +612,35 @@ this.onmessage = function(e) {
 
 	initChess();
 
+	function kingSquare(sideMy) {
+		for (var y = 0; y < 8; y++) {
+			for (var x = 0; x < 8; x++) {
+				var z = map[y][x];
+				if (z && mans[z] && mans[z].my === sideMy && mans[z].type === 'king') {
+					return { y: y, x: x };
+				}
+			}
+		}
+		return null;
+	}
+
+	function isSquareAttacked(y, x, byMy) {
+		for (var z in mans) {
+			var m = mans[z];
+			if (m.my !== byMy) continue;
+			var ps = m.pace();
+			for (var i in ps) {
+				if (ps[i].y === y && ps[i].x === x) return true;
+			}
+		}
+		return false;
+	}
+
+	function isKingInCheck(sideMy) {
+		var k = kingSquare(sideMy);
+		return k ? isSquareAttacked(k.y, k.x, !sideMy) : false;
+	}
+
 	function getValue(my) {
 		var val = 0;
 		for (var y = 0; y < 8; y++) {
@@ -648,6 +689,12 @@ this.onmessage = function(e) {
 				var x = man.x;
 				var y = man.y;
 				var eat = man.goto(pace.y, pace.x);
+				// 送将着法不入搜索
+				if (isKingInCheck(my)) {
+					man.goto(y, x);
+					map[pace.y][pace.x] = eat;
+					continue;
+				}
 				if (depth > 1) {
 					var best = getAlphaBeta(-B, -A, depth - 1, map, !my);
 					if (best) {

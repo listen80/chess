@@ -7,6 +7,14 @@
 import { init_map } from "./map.js";
 import { Man } from "./Man.js";
 import values from "./values.js";
+import {
+  kingSquare as rulesKingSquare,
+  isSquareAttacked as rulesAttacked,
+  isKingInCheck as rulesCheck,
+  leavesKingInCheck as rulesLeavesCheck,
+  legalPaces as rulesLegalPaces,
+  legalMoveCount as rulesLegalCount
+} from "./rules.js";
 
 var SIZE = 800;
 var CELL = 100;
@@ -22,6 +30,8 @@ var titleEl = document.getElementById('title');
 var endEl = document.getElementById('end');
 var endTitleEl = document.getElementById('end-title');
 var endDescEl = document.getElementById('end-desc');
+var promoteEl = document.getElementById('promote');
+var promoteBtnsEl = document.getElementById('promote-btns');
 
 // ---------- 状态 ----------
 var audio = {};
@@ -36,6 +46,7 @@ var aiThinking = false;
 var token = 0;            // 代次令牌：重开后丢弃在途 AI 结果
 var aiWorker = null;
 var aiCallback = null;
+var pendingPromote = null;   // 升变待选：{ man, eat }
 
 globalThis.mans = mans;
 
@@ -120,7 +131,8 @@ function buildGame() {
 function select(man) {
   if (preman) preman.uncheck();
   preman = man;
-  man.check();
+  man.paces = legalPaces(man);
+  man.checked = true;
 }
 
 function unselect() {
@@ -133,64 +145,108 @@ function aftergo() {
   unselect();
 }
 
-// 兵抵达底线自动升变为后
-function maybePromote(man) {
+// ---------- 升变 ----------
+var PROMO_TYPES = [
+  { type: 'queen', label: '后' },
+  { type: 'rook', label: '车' },
+  { type: 'knight', label: '马' },
+  { type: 'bishop', label: '象' }
+];
+
+function reachedPromotion(man) {
   var reach = man.my ? 0 : 7;
-  if (man.type !== 'pawn' || man.y !== reach) return;
+  return man.type === 'pawn' && man.y === reach;
+}
+
+function applyPromotion(man, type) {
   var color = man.my ? 'white' : 'black';
-  man.type = 'queen';
-  man.img = imgs[color + '_queen'];
-  man.key = color + '_queen_promo';
-  man.values = man.my ? values.queen : values.queen.slice().reverse();
+  man.type = type;
+  man.img = imgs[color + '_' + type];
+  man.key = color + '_' + type + '_promo';
+  man.values = man.my ? values[type] : values[type].slice().reverse();
   map[man.y][man.x] = man.key;
 }
 
-function move(man, y, x) {
-  var eat = man.goto(y, x);
-  maybePromote(man);
+// AI 侧固定升后
+function maybePromote(man) {
+  if (reachedPromotion(man)) applyPromotion(man, 'queen');
+}
+
+function openPromote(man) {
+  var color = man.my ? 'white' : 'black';
+  promoteBtnsEl.innerHTML = '';
+  PROMO_TYPES.forEach(function (p) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.setAttribute('aria-label', p.label);
+    var img = document.createElement('img');
+    img.src = 'images/' + color + '_' + p.type + '_3.png';
+    img.alt = p.label;
+    b.appendChild(img);
+    b.addEventListener('click', function () { choosePromotion(p.type); });
+    promoteBtnsEl.appendChild(b);
+  });
+  promoteEl.classList.remove('hidden');
+}
+
+function choosePromotion(type) {
+  if (!pendingPromote) return;
+  var man = pendingPromote.man;
+  var eat = pendingPromote.eat;
+  pendingPromote = null;
+  promoteEl.classList.add('hidden');
+  applyPromotion(man, type);
+  finishMove(man, eat);
+}
+
+function finishMove(man, eat) {
   aftergo();
   if (eat) audio.eat && audio.eat(); else audio.move && audio.move();
   draw();
   checkEnd();
+  if (!over) {
+    var checked = isKingInCheck(myturn);
+    if (checked) audio.check && audio.check();
+    setStatus('play', checked);
+  }
   // 人机模式下玩家执白，白方走后由 AI（黑方）应招
   if (!over && !pvp && man.my) aiPlay();
-  else if (!over) setStatus('play');
 }
 
-// ---------- 终局判定 ----------
-function findKing(sideMy) {
-  for (var y = 0; y < 8; y++) {
-    for (var x = 0; x < 8; x++) {
-      var z = map[y][x];
-      if (z) {
-        var m = mans[z];
-        if (m.my === sideMy && m.type === 'king') return true;
-      }
-    }
+function move(man, y, x) {
+  var eat = man.goto(y, x);
+  if (reachedPromotion(man)) {
+    man.uncheck();
+    preman = null;
+    pendingPromote = { man: man, eat: eat };
+    openPromote(man);
+    draw();
+    return;
   }
-  return false;
+  finishMove(man, eat);
 }
 
-function hasAnyMove(sideMy) {
-  for (var y = 0; y < 8; y++) {
-    for (var x = 0; x < 8; x++) {
-      var z = map[y][x];
-      if (z) {
-        var m = mans[z];
-        if (m.my === sideMy && m.pace().length > 0) return true;
-      }
-    }
-  }
-  return false;
-}
+// ---------- 将军 / 合法着法（薄封装，纯逻辑在 rules.js） ----------
+function kingSquare(sideMy) { return rulesKingSquare(map, mans, sideMy); }
+function isSquareAttacked(y, x, byMy) { return rulesAttacked(map, mans, byMy, y, x); }
+function isKingInCheck(sideMy) { return rulesCheck(map, mans, sideMy); }
+function leavesKingInCheck(man, ty, tx) { return rulesLeavesCheck(map, mans, man, ty, tx); }
+function legalPaces(man) { return rulesLegalPaces(map, mans, man); }
+function legalMoveCount(sideMy) { return rulesLegalCount(map, mans, sideMy); }
 
 function checkEnd() {
-  var white = findKing(true);
-  var black = findKing(false);
-  if (!black) return endGame(white ? 'white' : 'draw');
-  if (!white) return endGame(black ? 'black' : 'draw');
-  // 简化：待走方无子可动判负（未区分将军 / 困毙）
-  if (!hasAnyMove(myturn)) return endGame(myturn ? 'black' : 'white');
+  var wk = kingSquare(true);
+  var bk = kingSquare(false);
+  if (!bk) return endGame(wk ? 'white' : 'draw', 'capture');
+  if (!wk) return endGame(bk ? 'black' : 'draw', 'capture');
+
+  var toMove = myturn;
+  var count = legalMoveCount(toMove);
+  if (count === 0) {
+    // 被将军且无棋可走 = 将死；未被将军而无子可动 = 困毙（和棋）
+    if (isKingInCheck(toMove)) return endGame(toMove ? 'black' : 'white', 'checkmate');
+    return endGame('draw', 'stalemate');
+  }
   return null;
 }
 
@@ -268,6 +324,12 @@ function getAlphaBeta(A, B, depth, my) {
       var pace = paces[t];
       var ox = man.x, oy = man.y;
       var eat = man.goto(pace.y, pace.x);
+      // 送将着法不入搜索
+      if (isKingInCheck(my)) {
+        man.goto(oy, ox);
+        map[pace.y][pace.x] = eat;
+        continue;
+      }
       if (depth > 1) {
         var best = getAlphaBeta(-B, -A, depth - 1, !my);
         val = best ? -best.val : 9999;
@@ -320,7 +382,11 @@ function aiPlay() {
     if (eat) audio.eat && audio.eat(); else audio.move && audio.move();
     draw();
     checkEnd();
-    if (!over) setStatus('play');
+    if (!over) {
+      var checked = isKingInCheck(myturn);
+      if (checked) audio.check && audio.check();
+      setStatus('play', checked);
+    }
   };
 
   var data = { map: clone2Arr(map), depth: 3, my: false };
@@ -334,13 +400,14 @@ function aiPlay() {
 }
 
 // ---------- 流程 ----------
-function setStatus(kind) {
+function setStatus(kind, checked) {
   statusEl.className = 'status';
   if (kind === 'thinking') {
     statusEl.classList.add('thinking');
     statusEl.textContent = 'AI 思考中…';
   } else if (kind === 'play') {
-    statusEl.textContent = pvp ? (myturn ? '轮到白方' : '轮到黑方') : '轮到你（白）';
+    var base = pvp ? (myturn ? '轮到白方' : '轮到黑方') : '轮到你（白）';
+    statusEl.textContent = checked ? base + ' · 被将军！' : base;
   } else if (kind === 'over') {
     statusEl.classList.add('over');
   } else {
@@ -352,25 +419,29 @@ function startGame(usePvp) {
   token++;
   pvp = usePvp;
   buildGame();
+  pendingPromote = null;
+  promoteEl.classList.add('hidden');
   titleEl.classList.add('hidden');
   endEl.classList.add('hidden');
   setStatus('play');
 }
 
-function endGame(winner) {
+function endGame(winner, reason) {
   over = true;
   aiThinking = false;
+  pendingPromote = null;
+  promoteEl.classList.add('hidden');
   setStatus('over');
   var title, desc;
   if (winner === 'draw') {
     title = '平局';
-    desc = '双方均无胜算。';
+    desc = reason === 'stalemate' ? '无子可动，困毙和棋。' : '双方均无胜算。';
   } else if (winner === 'white') {
     title = pvp ? '白方胜利' : '你赢了！';
-    desc = pvp ? '白方俘获对方国王。' : '你俘获了对方国王，漂亮的一局。';
+    desc = reason === 'checkmate' ? '白方将死黑方。' : reason === 'capture' ? '白方俘获对方国王。' : '白方获胜。';
   } else {
     title = pvp ? '黑方胜利' : 'AI 获胜';
-    desc = pvp ? '黑方俘获对方国王。' : '国王被俘获，再来一局扳回来。';
+    desc = reason === 'checkmate' ? '黑方将死白方。' : reason === 'capture' ? '黑方俘获对方国王。' : '对方获胜，再来一局扳回来。';
   }
   endTitleEl.textContent = title;
   endDescEl.textContent = desc;
@@ -382,6 +453,8 @@ function backToTitle() {
   token++;
   over = true;
   aiThinking = false;
+  pendingPromote = null;
+  promoteEl.classList.add('hidden');
   endEl.classList.add('hidden');
   titleEl.classList.remove('hidden');
   setStatus('');
@@ -391,6 +464,7 @@ function backToTitle() {
 canvas.addEventListener('pointerdown', function (e) {
   e.preventDefault();
   if (over) return;
+  if (pendingPromote) return;
   if (!pvp && myturn !== true) return;
 
   var rect = canvas.getBoundingClientRect();
