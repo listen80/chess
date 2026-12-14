@@ -19,6 +19,9 @@ import {
 var SIZE = 800;
 var CELL = 100;
 
+// 基础子力价值（走法排序 MVV-LVA 用）
+var BASE_VALUE = { pawn: 100, knight: 320, bishop: 330, rook: 500, queen: 900, king: 0 };
+
 // ---------- DOM ----------
 var canvas = document.getElementById('board');
 var ctx = canvas.getContext('2d');
@@ -410,9 +413,17 @@ function getAlphaBeta(A, B, depth, my) {
   var mymans = getMans(my);
   for (var i in mymans) {
     var man = mymans[i];
-    var paces = man.pace();
+    // 走法排序：吃子按 MVV-LVA 优先，与 Worker 搜索一致
+    var rawPaces = man.pace();
+    var paces = rawPaces.map(function (p) {
+      var z = map[p.y][p.x];
+      var target = z ? mans[z] : null;
+      var s = target ? (BASE_VALUE[target.type] || 0) * 10 - (BASE_VALUE[man.type] || 0) : 0;
+      return { p: p, s: s };
+    });
+    paces.sort(function (a, b) { return b.s - a.s; });
     for (var t in paces) {
-      var pace = paces[t];
+      var pace = paces[t].p;
       var ox = man.x, oy = man.y;
       var eat = man.goto(pace.y, pace.x);
       // 送将着法不入搜索
