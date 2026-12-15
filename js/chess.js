@@ -16,12 +16,10 @@ import {
   legalMoveCount as rulesLegalCount
 } from "./rules.js";
 import { blip as endBlip } from "./sound.js";
+import { searchBest } from "./engine.js";
 
 var SIZE = 800;
 var CELL = 100;
-
-// 基础子力价值（走法排序 MVV-LVA 用）
-var BASE_VALUE = { pawn: 100, knight: 320, bishop: 330, rook: 500, queen: 900, king: 0 };
 
 // ---------- DOM ----------
 var canvas = document.getElementById('board');
@@ -425,81 +423,12 @@ function draw() {
   }
 }
 
-// ---------- 搜索（Alpha-Beta，主线程兜底） ----------
-function getValue(my) {
-  var val = 0;
-  for (var y = 0; y < 8; y++) {
-    for (var x = 0; x < 8; x++) {
-      var z = map[y][x];
-      if (z) {
-        var man = mans[z];
-        var v = man.valueAt(y, x);
-        val += man.my === my ? v : -v;
-      }
-    }
-  }
-  return val;
-}
-
-function getMans(my) {
-  var mymans = [];
-  for (var y = 0; y < 8; y++) {
-    for (var x = 0; x < 8; x++) {
-      var z = map[y][x];
-      if (z && mans[z].my === my) mymans.push(mans[z]);
-    }
-  }
-  return mymans;
-}
-
-function getAlphaBeta(A, B, depth, my) {
-  var val, bestpace;
-  var mymans = getMans(my);
-  for (var i in mymans) {
-    var man = mymans[i];
-    // 走法排序：吃子按 MVV-LVA 优先，与 Worker 搜索一致
-    // 兜底搜索的着法回传不带过路兵 / 易位标记，这类着法不纳入 AI 候选
-    var rawPaces = man.pace().filter(function (p) { return !p.ep && !p.castle; });
-    var paces = rawPaces.map(function (p) {
-      var z = map[p.y][p.x];
-      var target = z ? mans[z] : null;
-      var s = target ? (BASE_VALUE[target.type] || 0) * 10 - (BASE_VALUE[man.type] || 0) : 0;
-      return { p: p, s: s };
-    });
-    paces.sort(function (a, b) { return b.s - a.s; });
-    for (var t in paces) {
-      var pace = paces[t].p;
-      var ox = man.x, oy = man.y;
-      var eat = man.goto(pace.y, pace.x);
-      // 送将着法不入搜索
-      if (isKingInCheck(my)) {
-        man.goto(oy, ox);
-        map[pace.y][pace.x] = eat;
-        continue;
-      }
-      if (depth > 1) {
-        var best = getAlphaBeta(-B, -A, depth - 1, !my);
-        val = best ? -best.val : 9999;
-      } else {
-        val = getValue(my);
-      }
-      man.goto(oy, ox);
-      map[pace.y][pace.x] = eat;
-
-      if (val >= B) return { key: man.key, x: pace.y, y: pace.x, value: B };
-      if (val > A) {
-        A = val;
-        bestpace = { key: man.key, y: pace.y, x: pace.x, val: val };
-      }
-    }
-  }
-  return bestpace;
-}
+// ---------- AI 搜索（主线程兜底与 Worker 共用 engine.js） ----------
 
 // ---------- AI ----------
 function ensureWorker() {
   if (aiWorker) return;
-  aiWorker = new Worker('js/worker.js');
+  aiWorker = new Worker('js/worker.js', { type: 'module' });
   aiWorker.onmessage = function (e) {
     var cb = aiCallback;
     aiCallback = null;
@@ -508,8 +437,8 @@ function ensureWorker() {
   aiWorker.onerror = function () {
     var cb = aiCallback;
     aiCallback = null;
-    // Worker 异常回退主线程同步搜索
-    cb && cb(getAlphaBeta(-9999, 9999, 3, false));
+    // Worker 异常回退主线程同步搜索（与 Worker 同一套引擎）
+    cb && cb(searchBest(clone2Arr(map), ep, false, 3));
   };
 }
 
@@ -526,29 +455,39 @@ function aiPlay() {
     var fx = man.x, fy = man.y;
     var capKey = map[best.y][best.x];
     var capMan = capKey ? mans[capKey] : null;
-    var promo = man.type === 'pawn' && reachedPromotion(man)
+    var epCap = null, epFrom = null;
+    var castleRook = null, rookFrom = null, rookTo = null;
+    // 过路兵：被吃兵不在目标格，而在 capX/capY
+    if (best.ep) {
+      var epKey = map[best.capY][best.capX];
+      epCap = epKey ? mans[epKey] : null;
+      epFrom = [best.capX, best.capY];
+      if (epCap) {
+        map[best.capY][best.capX] = null;
+        delete mans[epCap.key];
+      }
+      capKey = null; capMan = null;
+    }
+    var promo = reachedPromotion(man)
       ? { type: man.type, img: man.img, key: man.key, values: man.values }
       : null;
     var eat = man.goto(best.y, best.x);
-    maybePromote(man);
-    pushHistory(man, [fx, fy], [best.x, best.y], capMan, capKey, promo);
-    updateEp(man, fy, best.y);
-    aftergo();
-    if (eat) audio.eat && audio.eat(); else audio.move && audio.move();
-    draw();
-    renderCaptured();
-    recordPosition();
-    checkEnd();
-    if (!over) {
-      var checked = isKingInCheck(myturn);
-      if (checked) audio.check && audio.check();
-      setStatus('play', checked);
+    // 王车易位：王到位后把对应车挪到易位侧
+    if (best.castle) {
+      var rk = map[best.rookFrom[1]][best.rookFrom[0]];
+      castleRook = rk ? mans[rk] : null;
+      rookFrom = best.rookFrom.slice();
+      rookTo = best.rookTo.slice();
+      if (castleRook) castleRook.goto(rookTo[1], rookTo[0]);
     }
+    maybePromote(man);
+    pushHistory(man, [fx, fy], [best.x, best.y], capMan, capKey, promo, epCap, epFrom, castleRook, rookFrom, rookTo);
+    finishMove(man, eat, fy, best.y);
   };
 
-  var data = { map: clone2Arr(map), depth: 3, my: false };
+  var data = { map: clone2Arr(map), ep: ep, depth: 3, my: false };
   if (location.protocol === 'file:') {
-    setTimeout(function () { apply(getAlphaBeta(-9999, 9999, 3, false)); }, 10);
+    setTimeout(function () { apply(searchBest(clone2Arr(map), ep, false, 3)); }, 10);
     return;
   }
   ensureWorker();
