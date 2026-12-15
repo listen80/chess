@@ -13,7 +13,9 @@ import {
   isKingInCheck as rulesCheck,
   leavesKingInCheck as rulesLeavesCheck,
   legalPaces as rulesLegalPaces,
-  legalMoveCount as rulesLegalCount
+  legalMoveCount as rulesLegalCount,
+  defaultRights as rulesDefaultRights,
+  updateRights as rulesUpdateRights
 } from "./rules.js";
 import { blip as endBlip } from "./sound.js";
 import { searchBest } from "./engine.js";
@@ -53,6 +55,7 @@ var pendingPromote = null;   // 升变待选：{ man, eat }
 var history = [];            // 走子历史栈，供悔棋回退
 var reps = {};               // 局面指纹 -> 出现次数（含待走方）
 var ep = null;               // 过路兵目标：{ x, y, capX, capY, side }，无则 null
+var rights = rulesDefaultRights(); // 易位权：{ whiteK, whiteQ, blackK, blackQ }
 
 globalThis.mans = mans;
 globalThis.ep = ep;
@@ -117,6 +120,7 @@ function buildGame() {
   history = [];
   reps = {};
   ep = null;
+  rights = rulesDefaultRights();
   globalThis.ep = ep;
 
   for (var y = 0; y < 8; y++) {
@@ -140,9 +144,15 @@ function buildGame() {
   draw();
 }
 
-// 局面指纹：待走方 + 全盘 key；用于三次重复判和
+// 易位权压缩成 FEN 式字符串（K/Q/k/q），用于局面指纹
+function rightsKey(r) {
+  var s = (r.whiteK ? 'K' : '') + (r.whiteQ ? 'Q' : '') + (r.blackK ? 'k' : '') + (r.blackQ ? 'q' : '');
+  return s || '-';
+}
+
+// 局面指纹：待走方 + 易位权 + 全盘 key + ep 权；用于三次重复判和
 function positionKey() {
-  var parts = [myturn ? 'w' : 'b', ep ? ('ep' + ep.x + ',' + ep.y) : '-'];
+  var parts = [myturn ? 'w' : 'b', rightsKey(rights), ep ? ('ep' + ep.x + ',' + ep.y) : '-'];
   for (var y = 0; y < 8; y++) {
     for (var x = 0; x < 8; x++) parts.push(map[y][x] || '.');
   }
@@ -160,8 +170,8 @@ function decPosition() {
   if (reps[k]) { reps[k]--; if (reps[k] <= 0) delete reps[k]; }
 }
 
-function pushHistory(man, from, to, captured, capturedKey, promo, epCap, epFrom, castleRook, rookFrom, rookTo) {
-  history.push({ man: man, from: from, to: to, captured: captured, capturedKey: capturedKey, promo: promo, epCap: epCap, epFrom: epFrom, castleRook: castleRook, rookFrom: rookFrom, rookTo: rookTo, epBefore: ep });
+function pushHistory(man, from, to, captured, capturedKey, promo, epCap, epFrom, castleRook, rookFrom, rookTo, rightsBefore) {
+  history.push({ man: man, from: from, to: to, captured: captured, capturedKey: capturedKey, promo: promo, epCap: epCap, epFrom: epFrom, castleRook: castleRook, rookFrom: rookFrom, rookTo: rookTo, epBefore: ep, rightsBefore: rightsBefore || rulesDefaultRights() });
 }
 
 // 一步走完后刷新过路兵标记：只有刚双步进的兵留下可被吃过的空格
@@ -295,10 +305,11 @@ function choosePromotion(type) {
   var capMan = pendingPromote.capMan;
   var capKey = pendingPromote.capKey;
   var promo = pendingPromote.promo;
+  var rightsBefore = pendingPromote.rightsBefore;
   pendingPromote = null;
   promoteEl.classList.add('hidden');
   applyPromotion(man, type);
-  pushHistory(man, from, [man.x, man.y], capMan, capKey, promo);
+  pushHistory(man, from, [man.x, man.y], capMan, capKey, promo, null, null, null, null, null, rightsBefore);
   finishMove(man, eat, from[1], man.y);
 }
 
@@ -321,6 +332,7 @@ function finishMove(man, eat, fromY, toY) {
 
 function move(man, y, x) {
   var fx = man.x, fy = man.y;
+  var rightsBefore = rights;
   var pace = null;
   for (var i = 0; i < man.paces.length; i++) {
     if (man.paces[i].y === y && man.paces[i].x === x) { pace = man.paces[i]; break; }
@@ -349,16 +361,18 @@ function move(man, y, x) {
     rookTo = pace.rookTo.slice();
     if (castleRook) castleRook.goto(rookTo[1], rookTo[0]);
   }
+  // 更新易位权：王/车移动、车在老家被吃都会失去对应权利
+  rights = rulesUpdateRights(rights, man, fx, fy, capMan || epCap);
   if (reachedPromotion(man)) {
     var promo = { type: man.type, img: man.img, key: man.key, values: man.values };
     man.uncheck();
     preman = null;
-    pendingPromote = { man: man, from: [fx, fy], eat: eat, capMan: capMan, capKey: capKey, promo: promo, epCap: epCap, epFrom: epFrom };
+    pendingPromote = { man: man, from: [fx, fy], eat: eat, capMan: capMan, capKey: capKey, promo: promo, epCap: epCap, epFrom: epFrom, rightsBefore: rightsBefore };
     openPromote(man);
     draw();
     return;
   }
-  pushHistory(man, [fx, fy], [x, y], capMan, capKey, null, epCap, epFrom, castleRook, rookFrom, rookTo);
+  pushHistory(man, [fx, fy], [x, y], capMan, capKey, null, epCap, epFrom, castleRook, rookFrom, rookTo, rightsBefore);
   finishMove(man, eat, fy, y);
 }
 
@@ -367,7 +381,7 @@ function kingSquare(sideMy) { return rulesKingSquare(map, mans, sideMy); }
 function isSquareAttacked(y, x, byMy) { return rulesAttacked(map, mans, byMy, y, x); }
 function isKingInCheck(sideMy) { return rulesCheck(map, mans, sideMy); }
 function leavesKingInCheck(man, ty, tx) { return rulesLeavesCheck(map, mans, man, ty, tx); }
-function legalPaces(man) { return rulesLegalPaces(map, mans, man); }
+function legalPaces(man) { return rulesLegalPaces(map, mans, man, rights); }
 function legalMoveCount(sideMy) { return rulesLegalCount(map, mans, sideMy); }
 
 function checkEnd() {
@@ -438,7 +452,7 @@ function ensureWorker() {
     var cb = aiCallback;
     aiCallback = null;
     // Worker 异常回退主线程同步搜索（与 Worker 同一套引擎）
-    cb && cb(searchBest(clone2Arr(map), ep, false, 3));
+    cb && cb(searchBest(clone2Arr(map), ep, rights, false, 3));
   };
 }
 
@@ -453,6 +467,7 @@ function aiPlay() {
     if (!best || !mans[best.key]) { draw(); return; }
     var man = mans[best.key];
     var fx = man.x, fy = man.y;
+    var rightsBefore = rights;
     var capKey = map[best.y][best.x];
     var capMan = capKey ? mans[capKey] : null;
     var epCap = null, epFrom = null;
@@ -480,14 +495,15 @@ function aiPlay() {
       rookTo = best.rookTo.slice();
       if (castleRook) castleRook.goto(rookTo[1], rookTo[0]);
     }
+    rights = rulesUpdateRights(rights, man, fx, fy, capMan || epCap);
     maybePromote(man);
-    pushHistory(man, [fx, fy], [best.x, best.y], capMan, capKey, promo, epCap, epFrom, castleRook, rookFrom, rookTo);
+    pushHistory(man, [fx, fy], [best.x, best.y], capMan, capKey, promo, epCap, epFrom, castleRook, rookFrom, rookTo, rightsBefore);
     finishMove(man, eat, fy, best.y);
   };
 
-  var data = { map: clone2Arr(map), ep: ep, depth: 3, my: false };
+  var data = { map: clone2Arr(map), ep: ep, rights: rights, depth: 3, my: false };
   if (location.protocol === 'file:') {
-    setTimeout(function () { apply(searchBest(clone2Arr(map), ep, false, 3)); }, 10);
+    setTimeout(function () { apply(searchBest(clone2Arr(map), ep, rights, false, 3)); }, 10);
     return;
   }
   ensureWorker();
@@ -612,6 +628,7 @@ function undoOne() {
   map[e.from[1]][e.from[0]] = man.key;
   ep = e.epBefore || null;
   globalThis.ep = ep;
+  if (e.rightsBefore) rights = Object.assign({}, e.rightsBefore);
   myturn = man.my;
 }
 

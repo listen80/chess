@@ -7,6 +7,7 @@
  * 棋子 key 形如 `white_rook` / `black_queen`。
  */
 import values from './values.js';
+import { defaultRights, updateRights } from './rules.js';
 
 export const BASE_VALUE = {
   pawn: 100, knight: 320, bishop: 330, rook: 500, queen: 900, king: 0,
@@ -18,22 +19,29 @@ function cloneMap(map) {
   return map.map(function (r) { return r.slice(); });
 }
 
-/** 由平面 map 与 ep 快照构造内部局面；mans 字典按 key 索引棋子对象 */
-export function buildPosition(map, ep) {
-  const pos = { map: cloneMap(map), mans: {}, ep: ep ? Object.assign({}, ep) : null };
+/** 由平面 map、ep 快照与易位权构造内部局面；mans 字典按 key 索引棋子对象 */
+export function buildPosition(map, ep, rights) {
+  const pos = {
+    map: cloneMap(map), mans: {},
+    ep: ep ? Object.assign({}, ep) : null,
+    rights: rights ? Object.assign({}, rights) : defaultRights(),
+  };
   for (let y = 0; y < 8; y++) {
     for (let x = 0; x < 8; x++) {
-      const key = pos.map[y][x];
-      if (!key) continue;
-      const info = key.split('_');
+      const raw = pos.map[y][x];
+      if (!raw) continue;
+      const info = raw.split('_');
       const my = info[0] === 'white';
       const type = info[1];
+      // 同型棋子可能共用同一棋种串（如多个 pawn），按格补唯一键，避免 mans 字典互相覆盖
+      const key = pos.mans[raw] ? raw + '@' + y + ',' + x : raw;
       const man = {
         key: key, type: type, my: my, x: x, y: y,
         values: my ? values[type] : values[type].slice().reverse(),
       };
       man.valueAt = function (yy, xx) { return man.values[yy][xx]; };
       pos.mans[key] = man;
+      pos.map[y][x] = key;
     }
   }
   return pos;
@@ -148,7 +156,7 @@ function isKingInCheck(pos, sideMy) {
   return isSquareAttacked(pos, !sideMy, k.y, k.x);
 }
 
-// 王车易位：王与车仍在初始位、中间空、王当前/途经/落点不受攻
+// 王车易位：王与车仍在初始位、中间空、王当前/途经/落点不受攻，且仍保有对应易位权
 function castlePaces(pos, man) {
   const out = [];
   if (man.type !== 'king') return out;
@@ -156,15 +164,18 @@ function castlePaces(pos, man) {
   if (man.y !== row || man.x !== 4) return out;
   if (isKingInCheck(pos, man.my)) return out;
   const enemy = !man.my;
+  const rights = pos.rights || defaultRights();
+  const canK = man.my ? rights.whiteK : rights.blackK;
+  const canQ = man.my ? rights.whiteQ : rights.blackQ;
 
   const rookK = manAt(pos, row, 7);
-  if (rookK && rookK.my === man.my && rookK.type === 'rook' &&
+  if (canK && rookK && rookK.my === man.my && rookK.type === 'rook' &&
     !manAt(pos, row, 5) && !manAt(pos, row, 6) &&
     !isSquareAttacked(pos, enemy, row, 5) && !isSquareAttacked(pos, enemy, row, 6)) {
     out.push({ x: 6, y: row, castle: 'K', rookFrom: [7, row], rookTo: [5, row] });
   }
   const rookQ = manAt(pos, row, 0);
-  if (rookQ && rookQ.my === man.my && rookQ.type === 'rook' &&
+  if (canQ && rookQ && rookQ.my === man.my && rookQ.type === 'rook' &&
     !manAt(pos, row, 1) && !manAt(pos, row, 2) && !manAt(pos, row, 3) &&
     !isSquareAttacked(pos, enemy, row, 3) && !isSquareAttacked(pos, enemy, row, 2)) {
     out.push({ x: 2, y: row, castle: 'Q', rookFrom: [0, row], rookTo: [3, row] });
@@ -221,6 +232,13 @@ export function undoMove(pos, man, pace, info) {
   }
 }
 
+// 依据走子更新易位权，返回旧权利对象以便回滚
+function applyRights(pos, man, info) {
+  const oldRights = pos.rights;
+  pos.rights = updateRights(pos.rights, man, info.ox, info.oy, info.eatMan || info.epMan);
+  return oldRights;
+}
+
 // 兵双步后生成新的 ep 快照；其余走法清掉 ep
 export function nextEp(man, fromY, toY) {
   if (man.type === 'pawn' && Math.abs(toY - fromY) === 2) {
@@ -256,7 +274,9 @@ export function legalMoves(pos, my) {
     for (let i = 0; i < paces.length; i++) {
       const pace = paces[i];
       const info = execMove(pos, man, pace);
+      const oldRights = applyRights(pos, man, info);
       if (!isKingInCheck(pos, my)) out.push({ man: man, pace: pace });
+      pos.rights = oldRights;
       undoMove(pos, man, pace, info);
     }
   }
@@ -265,8 +285,14 @@ export function legalMoves(pos, my) {
 
 // ---------- 置换表 ----------
 
+function rightsStr(r) {
+  const s = (r.whiteK ? 'K' : '') + (r.whiteQ ? 'Q' : '') + (r.blackK ? 'k' : '') + (r.blackQ ? 'q' : '');
+  return s || '-';
+}
+
 function posKey(pos, my) {
   let s = my ? 'w' : 'b';
+  s += rightsStr(pos.rights || defaultRights());
   s += pos.ep ? ('ep' + pos.ep.x + ',' + pos.ep.y) : '-';
   for (let y = 0; y < 8; y++) {
     s += '|' + pos.map[y].join(',');
@@ -275,10 +301,87 @@ function posKey(pos, my) {
 }
 
 const TT_LIMIT = 200000;
+const NODE_LIMIT = 200000;   // 单次搜索节点护栏，超限直接回退到当前评估，避免深搜索爆炸
+const QUIESCENCE_DEPTH = 8; // 静止搜索（只吃子）最大延伸层数
+
+function moveRef(man, pace) { return { key: man.key, y: pace.y, x: pace.x }; }
+function sameMove(ref, man, pace) {
+  return ref && ref.key === man.key && ref.y === pace.y && ref.x === pace.x;
+}
+
+function makeCtx(opts) {
+  return {
+    nodes: 0,
+    limit: (opts && opts.nodeLimit) || NODE_LIMIT,
+    history: new Map(),   // 历史启发：越常带来剪枝的静态着法分越高
+    killers: [],         // 每个 ply 最多记 2 个失败-高着法（杀手）
+  };
+}
+
+function scoreMove(pos, m, ttBest, ply, ctx) {
+  const target = manAt(pos, m.pace.y, m.pace.x);
+  let s;
+  if (ttBest && sameMove(ttBest, m.man, m.pace)) s = 1000000000;
+  else if (target) s = 10000000 + BASE_VALUE[target.type] * 10 - BASE_VALUE[m.man.type];
+  else if ((ctx.killers[ply] || []).some(k => sameMove(k, m.man, m.pace))) s = 5000000;
+  else s = ctx.history.get(moveRef(m.man, m.pace).key + ',' + m.pace.y + ',' + m.pace.x) || 0;
+  return s;
+}
+
+function orderMoves(pos, moves, ttBest, ply, ctx) {
+  const scored = moves.map(function (m) { return { m: m, s: scoreMove(pos, m, ttBest, ply, ctx) }; });
+  scored.sort(function (a, b) { return b.s - a.s; });
+  return scored;
+}
+
+// ---------- 静止搜索：叶子节点只展开吃子（被将军时展开全部），避免地平线漏算 ----------
+
+function quiescence(pos, A, B, my, ply, qd, ctx) {
+  if (ctx.nodes > ctx.limit) return evaluate(pos, my);
+  ctx.nodes++;
+
+  const inCheck = isKingInCheck(pos, my);
+  const stand = evaluate(pos, my);
+  if (!inCheck) {
+    if (stand >= B) return B;
+    if (stand > A) A = stand;
+  }
+
+  const all = legalMoves(pos, my);
+  if (all.length === 0) return inCheck ? -MATE + ply : stand;
+
+  // 未被将军时只看吃子；被将军时必须给所有合法逃逸着法
+  const qmoves = inCheck ? all : all.filter(function (m) {
+    return !!m.pace.ep || !!manAt(pos, m.pace.y, m.pace.x);
+  });
+  const scored = orderMoves(pos, qmoves, null, ply, ctx);
+  const oldEp = pos.ep;
+
+  for (let i = 0; i < scored.length; i++) {
+    const man = scored[i].m.man;
+    const pace = scored[i].m.pace;
+    const info = execMove(pos, man, pace);
+    const oldRights = applyRights(pos, man, info);
+    pos.ep = nextEp(man, info.oy, pace.y);
+    let v;
+    if (qd <= 0) v = evaluate(pos, !my);
+    else v = -quiescence(pos, -B, -A, !my, ply + 1, qd - 1, ctx);
+    pos.ep = oldEp;
+    pos.rights = oldRights;
+    undoMove(pos, man, pace, info);
+
+    if (v >= B) return B;
+    if (v > A) A = v;
+  }
+  return A;
+}
 
 // ---------- Alpha-Beta ----------
 
-function alphabeta(pos, A, B, depth, my, tt, ply) {
+function alphabeta(pos, A, B, depth, my, tt, ply, ctx) {
+  if (ctx.nodes > ctx.limit) return evaluate(pos, my);
+  ctx.nodes++;
+
   const key = posKey(pos, my);
   const entry = tt.get(key);
   if (entry && entry.depth >= depth) {
@@ -292,16 +395,8 @@ function alphabeta(pos, A, B, depth, my, tt, ply) {
     return isKingInCheck(pos, my) ? -MATE + ply : 0;
   }
 
-  // 排序：TT 记的最佳着法优先，其余按 MVV-LVA
   const ttBest = entry && entry.best ? entry.best : null;
-  const scored = moves.map(function (m) {
-    let s = 0;
-    const target = manAt(pos, m.pace.y, m.pace.x);
-    if (target) s = BASE_VALUE[target.type] * 10 - BASE_VALUE[m.man.type];
-    if (ttBest && ttBest.key === m.man.key && ttBest.y === m.pace.y && ttBest.x === m.pace.x) s += 100000;
-    return { m: m, s: s };
-  });
-  scored.sort(function (a, b) { return b.s - a.s; });
+  const scored = orderMoves(pos, moves, ttBest, ply, ctx);
 
   let bestVal = -Infinity;
   let bestMove = null;
@@ -311,24 +406,35 @@ function alphabeta(pos, A, B, depth, my, tt, ply) {
     const man = scored[i].m.man;
     const pace = scored[i].m.pace;
     const info = execMove(pos, man, pace);
+    const oldRights = applyRights(pos, man, info);
     pos.ep = nextEp(man, info.oy, pace.y);
     let v;
     if (depth <= 1) {
-      v = evaluate(pos, my);
+      v = -quiescence(pos, -B, -A, !my, ply + 1, QUIESCENCE_DEPTH, ctx);
     } else {
-      v = -alphabeta(pos, -B, -A, depth - 1, !my, tt, ply + 1);
+      v = -alphabeta(pos, -B, -A, depth - 1, !my, tt, ply + 1, ctx);
     }
     pos.ep = oldEp;
+    pos.rights = oldRights;
     undoMove(pos, man, pace, info);
 
     if (v > bestVal) {
       bestVal = v;
-      bestMove = { key: man.key, y: pace.y, x: pace.x, ep: !!pace.ep,
-        capX: pace.capX != null ? pace.capX : null, capY: pace.capY != null ? pace.capY : null,
-        castle: pace.castle || null,
-        rookFrom: pace.rookFrom ? pace.rookFrom.slice() : null, rookTo: pace.rookTo ? pace.rookTo.slice() : null };
+      bestMove = moveRef(man, pace);
     }
-    if (bestVal >= B) break;
+    if (bestVal >= B) {
+      // 非吃子的失败-高着法记为杀手，并累加历史分
+      const isCapture = !!pace.ep || !!manAt(pos, pace.y, pace.x);
+      if (!isCapture) {
+        const hk = man.key + ',' + pace.y + ',' + pace.x;
+        ctx.history.set(hk, (ctx.history.get(hk) || 0) + depth * depth);
+        const killers = ctx.killers[ply] || [];
+        killers.unshift(moveRef(man, pace));
+        if (killers.length > 2) killers.pop();
+        ctx.killers[ply] = killers;
+      }
+      break;
+    }
     if (bestVal > A) A = bestVal;
   }
 
@@ -343,18 +449,12 @@ function alphabeta(pos, A, B, depth, my, tt, ply) {
 
 // ---------- 根节点：迭代加深 ----------
 
-function rootSearch(pos, my, maxDepth, tt) {
+function rootSearch(pos, my, maxDepth, tt, ctx) {
   let result = null;
   for (let d = 1; d <= maxDepth; d++) {
     const moves = legalMoves(pos, my);
     if (moves.length === 0) break;
-    const scored = moves.map(function (m) {
-      let s = 0;
-      const target = manAt(pos, m.pace.y, m.pace.x);
-      if (target) s = BASE_VALUE[target.type] * 10 - BASE_VALUE[m.man.type];
-      return { m: m, s: s };
-    });
-    scored.sort(function (a, b) { return b.s - a.s; });
+    const scored = orderMoves(pos, moves, null, 0, ctx);
 
     let bestVal = -Infinity, bestMove = null;
     const oldEp = pos.ep;
@@ -362,9 +462,11 @@ function rootSearch(pos, my, maxDepth, tt) {
       const man = scored[i].m.man;
       const pace = scored[i].m.pace;
       const info = execMove(pos, man, pace);
+      const oldRights = applyRights(pos, man, info);
       pos.ep = nextEp(man, info.oy, pace.y);
-      const v = -alphabeta(pos, -999999, 999999, d - 1, !my, tt, 1);
+      const v = -alphabeta(pos, -999999, 999999, d - 1, !my, tt, 1, ctx);
       pos.ep = oldEp;
+      pos.rights = oldRights;
       undoMove(pos, man, pace, info);
       if (v > bestVal) {
         bestVal = v;
@@ -376,16 +478,19 @@ function rootSearch(pos, my, maxDepth, tt) {
       }
     }
     if (bestMove) result = bestMove;
+    // 节点护栏：当前轮已耗尽预算，不再继续加深
+    if (ctx.nodes > ctx.limit) break;
   }
   return result;
 }
 
 /**
- * 入口：给定平面 map、当前 ep、执先方 my，返回最佳着法。
- * @returns {{key,y,x,val,ep,castle,rookFrom,rookTo}|null}
+ * 入口：给定平面 map、当前 ep、易位权 rights、执先方 my，返回最佳着法。
+ * @returns {{key,y,x,val,ep,capX,capY,castle,rookFrom,rookTo}|null}
  */
-export function searchBest(map, ep, my, maxDepth) {
-  const pos = buildPosition(map, ep);
+export function searchBest(map, ep, rights, my, maxDepth, opts) {
+  const pos = buildPosition(map, ep, rights);
   const tt = new Map();
-  return rootSearch(pos, my, maxDepth, tt);
+  const ctx = makeCtx(opts);
+  return rootSearch(pos, my, maxDepth, tt, ctx);
 }
