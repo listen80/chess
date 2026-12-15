@@ -103,10 +103,11 @@ function plainPaces(pos, man) {
   } else if (type === 'pawn') {
     const dir = my ? -1 : 1;
     const startRow = my ? 6 : 1;
+    const lastRank = my ? 0 : 7;
     // 直进
     const fy = y + dir;
     if (inB(fy, x) && !manAt(pos, fy, x)) {
-      out.push({ x: x, y: fy });
+      out.push({ x: x, y: fy, promote: fy === lastRank });
       if (y === startRow && !manAt(pos, y + dir * 2, x)) {
         out.push({ x: x, y: y + dir * 2 });
       }
@@ -116,7 +117,7 @@ function plainPaces(pos, man) {
       const yy = y + dir, xx = x + sx;
       if (!inB(yy, xx)) continue;
       const m = manAt(pos, yy, xx);
-      if (m && m.my !== my) out.push({ x: xx, y: yy });
+      if (m && m.my !== my) out.push({ x: xx, y: yy, promote: yy === lastRank });
     }
     // 过路兵：对手上一手双步进兵，越过的空格在 ep.y，被吃兵在 ep.capY
     const ep = pos.ep;
@@ -249,14 +250,53 @@ export function nextEp(man, fromY, toY) {
 
 // ---------- 评估 ----------
 
+// 通路兵：相邻三列前方没有对方同列/邻列兵
+function passedPawnBonus(man) {
+  const dir = man.my ? -1 : 1;
+  const startY = man.my ? 1 : 6; // 距底线的剩余行数越大，奖励越高
+  const rankProgress = man.my ? (6 - man.y) : (man.y - 1);
+  return 12 + rankProgress * 8;
+}
+
 export function evaluate(pos, my) {
   let val = 0;
+  const pawnList = { white: [], black: [] };
+  const pawnFile = { white: [0,0,0,0,0,0,0,0], black: [0,0,0,0,0,0,0,0] };
   for (let y = 0; y < 8; y++) {
     for (let x = 0; x < 8; x++) {
       const m = manAt(pos, y, x);
       if (!m) continue;
       const v = m.valueAt(y, x);
       val += m.my === my ? v : -v;
+      if (m.type === 'pawn') {
+        const side = m.my ? 'white' : 'black';
+        pawnList[side].push(m);
+        pawnFile[side][x]++;
+      }
+    }
+  }
+
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 8; x++) {
+      const m = manAt(pos, y, x);
+      if (!m) continue;
+      const sign = m.my === my ? 1 : -1;
+      if (m.type === 'pawn') {
+        const enemySide = m.my ? 'black' : 'white';
+        let blocked = false;
+        for (const p of pawnList[enemySide]) {
+          if (Math.abs(p.x - m.x) <= 1 && (m.my ? p.y > m.y : p.y < m.y)) { blocked = true; break; }
+        }
+        if (!blocked) val += sign * passedPawnBonus(m);
+      } else if (m.type === 'rook') {
+        const pawnsOnFile = pawnFile.white[x] + pawnFile.black[x];
+        if (pawnsOnFile === 0) val += sign * 22;        // 开放线
+        else if (pawnFile[m.my ? 'white' : 'black'][x] === 0) val += sign * 10; // 半开放线
+      } else if (m.type === 'king') {
+        // 王中心化：越靠近棋盘中心奖励越高（终局更主动）
+        const centerDist = Math.abs(x - 3.5) + Math.abs(y - 3.5);
+        val += sign * Math.max(0, 6 - centerDist) * 3;
+      }
     }
   }
   return val;
@@ -313,15 +353,29 @@ function makeCtx(opts) {
   return {
     nodes: 0,
     limit: (opts && opts.nodeLimit) || NODE_LIMIT,
+    deadline: (opts && opts.timeMs) ? Date.now() + opts.timeMs : null,
     history: new Map(),   // 历史启发：越常带来剪枝的静态着法分越高
     killers: [],         // 每个 ply 最多记 2 个失败-高着法（杀手）
   };
+}
+
+function overBudget(ctx) {
+  return ctx.nodes > ctx.limit || (ctx.deadline !== null && Date.now() > ctx.deadline);
+}
+
+// 跨回合复用的置换表（同模块内多次 searchBest 之间保留；局面键含全盘/权利/ep，命中安全）
+let persistentTT = null;
+
+/** 清空跨回合置换表（新开局 / 悔棋重开时调用） */
+export function resetEngineCache() {
+  persistentTT = null;
 }
 
 function scoreMove(pos, m, ttBest, ply, ctx) {
   const target = manAt(pos, m.pace.y, m.pace.x);
   let s;
   if (ttBest && sameMove(ttBest, m.man, m.pace)) s = 1000000000;
+  else if (m.pace.promote) s = 8000000;
   else if (target) s = 10000000 + BASE_VALUE[target.type] * 10 - BASE_VALUE[m.man.type];
   else if ((ctx.killers[ply] || []).some(k => sameMove(k, m.man, m.pace))) s = 5000000;
   else s = ctx.history.get(moveRef(m.man, m.pace).key + ',' + m.pace.y + ',' + m.pace.x) || 0;
@@ -337,7 +391,7 @@ function orderMoves(pos, moves, ttBest, ply, ctx) {
 // ---------- 静止搜索：叶子节点只展开吃子（被将军时展开全部），避免地平线漏算 ----------
 
 function quiescence(pos, A, B, my, ply, qd, ctx) {
-  if (ctx.nodes > ctx.limit) return evaluate(pos, my);
+  if (overBudget(ctx)) return evaluate(pos, my);
   ctx.nodes++;
 
   const inCheck = isKingInCheck(pos, my);
@@ -379,7 +433,7 @@ function quiescence(pos, A, B, my, ply, qd, ctx) {
 // ---------- Alpha-Beta ----------
 
 function alphabeta(pos, A, B, depth, my, tt, ply, ctx) {
-  if (ctx.nodes > ctx.limit) return evaluate(pos, my);
+  if (overBudget(ctx)) return evaluate(pos, my);
   ctx.nodes++;
 
   const key = posKey(pos, my);
@@ -476,10 +530,11 @@ function rootSearch(pos, my, maxDepth, tt, ctx) {
           rookFrom: pace.rookFrom ? pace.rookFrom.slice() : null,
           rookTo: pace.rookTo ? pace.rookTo.slice() : null };
       }
+      if (overBudget(ctx)) break;
     }
     if (bestMove) result = bestMove;
-    // 节点护栏：当前轮已耗尽预算，不再继续加深
-    if (ctx.nodes > ctx.limit) break;
+    // 预算护栏：节点超限或到达时限，不再继续加深
+    if (overBudget(ctx)) break;
   }
   return result;
 }
@@ -490,7 +545,8 @@ function rootSearch(pos, my, maxDepth, tt, ctx) {
  */
 export function searchBest(map, ep, rights, my, maxDepth, opts) {
   const pos = buildPosition(map, ep, rights);
-  const tt = new Map();
+  const reuse = !(opts && opts.reuseTT === false);
+  const tt = reuse ? (persistentTT || (persistentTT = new Map())) : new Map();
   const ctx = makeCtx(opts);
   return rootSearch(pos, my, maxDepth, tt, ctx);
 }

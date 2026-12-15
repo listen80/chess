@@ -7,6 +7,9 @@ import { searchBest } from './engine.js';
 
 self.onmessage = function (e) {
   const data = e.data || {};
-  const best = searchBest(data.map, data.ep || null, data.rights || null, !!data.my, data.depth || 3);
+  const best = searchBest(data.map, data.ep || null, data.rights || null, !!data.my, data.depth || 3, {
+    timeMs: data.timeMs || null,
+    nodeLimit: data.nodeLimit || null,
+  });
   self.postMessage(best);
 };

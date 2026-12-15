@@ -18,7 +18,7 @@ import {
   updateRights as rulesUpdateRights
 } from "./rules.js";
 import { blip as endBlip } from "./sound.js";
-import { searchBest } from "./engine.js";
+import { searchBest, resetEngineCache } from "./engine.js";
 
 var SIZE = 800;
 var CELL = 100;
@@ -121,6 +121,7 @@ function buildGame() {
   reps = {};
   ep = null;
   rights = rulesDefaultRights();
+  resetEngineCache();
   globalThis.ep = ep;
 
   for (var y = 0; y < 8; y++) {
@@ -501,9 +502,9 @@ function aiPlay() {
     finishMove(man, eat, fy, best.y);
   };
 
-  var data = { map: clone2Arr(map), ep: ep, rights: rights, depth: 3, my: false };
+  var data = { map: clone2Arr(map), ep: ep, rights: rights, depth: 3, timeMs: 1500, my: false };
   if (location.protocol === 'file:') {
-    setTimeout(function () { apply(searchBest(clone2Arr(map), ep, rights, false, 3)); }, 10);
+    setTimeout(function () { apply(searchBest(clone2Arr(map), ep, rights, false, 3, { timeMs: 1500 })); }, 10);
     return;
   }
   ensureWorker();
